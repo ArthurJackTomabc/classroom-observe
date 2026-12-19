@@ -29,10 +29,12 @@ def extract_audio(video_path, wav_path, sr=16000, enhance=False):
 
 def extract_frames(video_path, out_dir, fps=1):
     """按 fps 抽帧（默认 1fps，与活动边界 ±2s 精度目标匹配）。"""
+    from pipeline import config as C
     os.makedirs(out_dir, exist_ok=True)
+    width = max(960, C.YOLO_IMGSZ)
     subprocess.run(
         [FF, "-hide_banner", "-y", "-i", video_path,
-         "-vf", f"fps={fps},scale=960:-2", "-q:v", "5",
+         "-vf", f"fps={fps},scale={width}:-2", "-q:v", "5",
          os.path.join(out_dir, "f%06d.jpg")],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )

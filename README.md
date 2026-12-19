@@ -31,10 +31,16 @@ python server.py
 | `CLASSROOM_YOLO_MODEL` / `CLASSROOM_YOLO_IMGSZ` / `CLASSROOM_YOLO_CONF` | yolo11n-pose / 960 / 0.25 | 姿态模型、输入尺寸与阈值 |
 | `CLASSROOM_FRAME_FPS` | 1 | 抽帧率（正整数） |
 | `CLASSROOM_ENHANCE` | 0 | 设为 1 开启音频高通与降噪，可能损伤人声，需对比验证 |
-| `CLASSROOM_CACHE_VERSION` | 2 | 手动变更以强制刷新中间缓存 |
+| `CLASSROOM_CACHE_VERSION` | 3 | 手动变更以强制刷新中间缓存 |
 | `CLASSROOM_CAMPP_MODEL` | `models/3dspeaker_speech_campplus_sv_zh_en_16k_common.onnx` | 实验性声纹模型路径 |
 
 缓存按视频内容和配置校验；替换同路径模型文件后，请更改缓存版本。重名上传会保存为新文件。旧报告可保留。
+
+## 举手与站立候选
+
+使用现有 YOLO11-pose 关键点：腕部相对肩部的位置给出疑似举手；髋、膝、踝可见且腿部近似伸直向下时给出疑似站立。报告的“画面行为候选”列出可点击回放的区间；腿部被桌椅遮挡时不作站立判断，并显示可观察窗口数。候选包含教师，不能当作学生人数或行为次数，也不能证明发生了从坐到站的动作。
+
+默认 1fps、每 2 秒一个候选窗口，短暂动作可能漏掉；可尝试 `CLASSROOM_FRAME_FPS=2` 提高采样，但处理时间与存储占用会增加。更清晰的全身机位或合适的更大 pose 模型可能有所帮助，远景和遮挡仍需人工复核。更新后需重新分析视频，旧报告不会自动新增候选列表。
 
 ## 局限与改进建议
 
@@ -50,6 +56,7 @@ python tests/test_fuse.py
 python tests/test_speaker_vad.py
 python tests/test_asr.py
 python tests/test_pipeline.py
+python tests/test_vision.py
 # API 测试还需 pip install httpx
 python tests/test_server.py
 ```

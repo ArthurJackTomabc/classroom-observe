@@ -89,18 +89,66 @@ def _nms(boxes, scores, iou_thr=0.55):
     return keep
 
 
+def _standing_candidate(k):
+    """Return (standing candidate, legs observable); never infer from a hidden leg.
+
+    At least one hip-knee-ankle chain must be confidently visible. A near-straight
+    downward leg is a heuristic for standing, not evidence of a sit-to-stand action.
+    """
+    observable = False
+    for hip_i, knee_i, ankle_i in ((11, 13, 15), (12, 14, 16)):
+        hip, knee, ankle = k[hip_i], k[knee_i], k[ankle_i]
+        if min(hip[2], knee[2], ankle[2]) <= .4:
+            continue
+        upper, lower = hip[:2] - knee[:2], ankle[:2] - knee[:2]
+        lu, ll = float(np.linalg.norm(upper)), float(np.linalg.norm(lower))
+        if min(lu, ll) < 8:
+            continue
+        observable = True
+        cosine = float(np.dot(upper, lower) / (lu * ll))
+        if knee[1] > hip[1] + 0.3 * lu and ankle[1] > knee[1] + 0.3 * ll and cosine < -0.85:
+            return True, True
+    return False, observable
+
+
+def behavior_events(windows, dur, win=WIN):
+    """Merge adjacent positive sampled windows into reviewable candidate intervals."""
+    events = []
+    for kind, key, label in (("handup", "handup_raw", "疑似举手"),
+                              ("standing", "standing", "疑似站立")):
+        current = None
+        for w in windows:
+            count = w.get(key, 0)
+            start, end = w['t0'], min(dur, w['t0'] + win)
+            if count > 0:
+                if current is not None and abs(current['end'] - start) < 0.01:
+                    current['end'] = end
+                    current['peak'] = max(current['peak'], count)
+                else:
+                    current = {'kind': kind, 'label': label, 'start': start,
+                               'end': end, 'peak': count}
+                    events.append(current)
+            else:
+                current = None
+    return sorted(events, key=lambda e: (e['start'], e['kind']))
+
+
 def _frame_stats(kpts):
-    """一帧关键点 (n,17,3) → (n_person, handup, write_pose, hip_median)。
+    """一帧关键点 (n,17,3) → (人数, 举手, 伏案, 髋中位, 站立候选, 腿部可观察人数)。
 
     尺度归一化：以同人肩-髋垂直距离为尺度，远近/机位变化不敏感。
     """
     n = kpts.shape[0]
     if n == 0:
-        return 0, 0, 0, None
+        return 0, 0, 0, None, 0, 0
     handup = 0
     write_pose = 0
     hips = []
+    standing = observable = 0
     for k in kpts:
+        stand, visible = _standing_candidate(k)
+        standing += int(stand)
+        observable += int(visible)
         nose = k[0]
         l_w, r_w = k[9], k[10]
         l_sh, r_sh, hip = k[5], k[6], k[11]
@@ -121,7 +169,7 @@ def _frame_stats(kpts):
         if hip[2] > .3:
             hips.append(hip[1])
     hip_med = float(np.median(hips)) if hips else None
-    return n, handup, write_pose, hip_med
+    return n, handup, write_pose, hip_med, standing, observable
 
 
 def _median3(vals):
@@ -159,7 +207,7 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
     n_win = int(np.ceil(dur / WIN))
     # 实际抽帧率（帧数/时长），用于帧→窗口对齐（兼容非整数 fps）
     fps_actual = max(len(frames) / max(dur, 1e-6), 1e-6)
-    agg = [{"n": [], "hand": [], "write": [], "hip": []} for _ in range(n_win)]
+    agg = [{"n": [], "hand": [], "write": [], "hip": [], "standing": [], "legs_visible": []} for _ in range(n_win)]
     for i, fp in enumerate(frames):
         img = cv2.imread(fp, cv2.IMREAD_COLOR)
         if img is None:
@@ -189,12 +237,14 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
             kpts[:, :, 2] = kp[:, 2, :].T
         else:
             kpts = np.zeros((0, 17, 3), np.float32)
-        n, hand, write, hip = _frame_stats(kpts)
+        n, hand, write, hip, standing, legs_visible = _frame_stats(kpts)
         wi = min(int((i / fps_actual) // WIN), n_win - 1)
         a = agg[wi]
         a["n"].append(n)
         a["hand"].append(hand)
         a["write"].append(write)
+        a["standing"].append(standing)
+        a["legs_visible"].append(legs_visible)
         if hip is not None:
             a["hip"].append(hip)
     # 场景切换：每窗口取首帧 HSV 直方图，与上一窗口比较（与窗口严格对齐）
@@ -230,6 +280,11 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
             "t0": round(wi * WIN, 1),
             "n": n_sm,
             "handup": hand_sm,
+            # Raw peak retains brief candidates; smoothed activity features stay separate.
+            "handup_raw": raw_hand[wi],
+            "standing": max(a["standing"], default=0),
+            "legs_visible": max(a["legs_visible"], default=0),
+            "sampled_frames": len(a["n"]),
             "write": write_sm,
             "handup_ratio": round(min(hand_sm / n_sm, 1.0), 3) if n_sm else 0.0,
             "write_ratio": round(min(write_sm / n_sm, 1.0), 3) if n_sm else 0.0,
@@ -239,7 +294,8 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
             "cut": round(cuts[wi], 3),
         })
     data = {"dur": dur, "win": WIN, "windows": windows, "ep": ep,
-            "model": C.YOLO_MODEL, "imgsz": size, "conf": conf}
+            "model": C.YOLO_MODEL, "imgsz": size, "conf": conf,
+            "behavior_events": behavior_events(windows, dur)}
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
     print(f"[vision] {len(frames)} 帧 → {n_win} 窗口, 后端 {ep}, 耗时 {time.time() - t0:.1f}s")
