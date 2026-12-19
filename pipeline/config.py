@@ -10,7 +10,7 @@
   CLASSROOM_YOLO_CONF       检测置信度（默认 0.25）
   CLASSROOM_FRAME_FPS       抽帧帧率（默认 1）
   CLASSROOM_ENHANCE         1=抽轨时开轻量降噪+高通（默认 0）
-  CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 2）
+  CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 3）
 """
 import os
 
@@ -51,7 +51,7 @@ FRAME_FPS = _env_int("CLASSROOM_FRAME_FPS", 1)
 
 # ---- 音频增强 / 缓存 ----
 ENHANCE = _env("CLASSROOM_ENHANCE", "0") == "1"
-CACHE_VERSION = _env("CLASSROOM_CACHE_VERSION", "2")
+CACHE_VERSION = _env("CLASSROOM_CACHE_VERSION", "3")
 
 # ---- 说话人 ----
 # CAM++ 声纹模型文件名（放在 models/ 下，见 README 下载命令）；缺失则自动回退 log-mel

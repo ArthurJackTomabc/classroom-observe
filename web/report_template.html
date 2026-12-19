@@ -4661,6 +4661,7 @@ canvas{max-width:100%;max-height:100%}.summary>*{min-width:0}.plot,.radar,.line{
 <section><h2>教学用语占比</h2><div class="plot"><canvas id=lang></canvas><div class=middle id=lm></div></div><div id=ll></div></section>
 </div>
 <section><div class=flex><h2>课堂活动趋势</h2><small>每两分钟内的时长占比，点击数据点回放</small></div><div class=line><canvas id=line></canvas></div></section>
+<section id=pose-review hidden><h2>画面行为候选 · 请复核</h2><p id=pose-note class=hint></p><div id=pose-events></div></section>
 <section id=observations><div class=flex><h2>课堂观察与建议</h2><small>点击时间回看上下文</small></div><div class=notes id=notes></div></section>
 <section id=review><div class=flex><h2>片段核对</h2><div class="flex actions"><select id=filter></select><input id=query placeholder="搜索转写或判断依据" type=search></div></div><p class=hint>修改会立即重算；点“保存修订”保存至线上，点“保存报告”下载独立文件。主讲按声音相似度估计，短句可能混入学生回答。</p><div id=count></div><div class=box id=box></div></section>
 <section><h2>统计口径</h2><div id=method></div>
@@ -4682,6 +4683,20 @@ $('title').textContent=document.title=D.title+' · 课堂分析'
 $('file').textContent=D.name+'　/　'+tm(T)+'　/　'+(D.notes.length?'已抽帧核对主要活动':'自动初判 · 请核对')+((D.meta&&D.meta.lang)?'　/　'+(D.meta.lang==='en'?'英语课':'中文课')+(D.meta.agree!=null?'　/　双引擎一致率 '+(D.meta.agree*100).toFixed(0)+'%':'')+(D.meta.recovered?'　/　补段 '+D.meta.recovered+' 段':'')+(D.meta.speaker&&D.meta.speaker.backend==='campp'?'　/　声纹 CAM++':''):'')
 $('method').textContent=D.notes.length?'本课结合语音转写、教师指令和关键帧核对主要活动与部分提问。切换点精确到约秒，数学术语和人名可能转写有误。观察建议基于初次核对。':'本次由本地语音识别、说话人相似度和中文规则自动分析。活动结合教师指令、主讲停顿与画面姿态识别（举手、伏案、起立与场景切换，判断依据见各活动段）。建议先核对长停顿与活动边界。'
 if(D.meta&&D.meta.speaker_unknown&&D.meta.speaker_unknown.length) $('method').textContent+=' 声音不足以判定身份 '+D.meta.speaker_unknown.length+' 段；这些段目前按非教师显示，请逐段复核，不应直接作为师生统计依据。';
+const pose=D.meta&&D.meta.vision;
+if(pose&&Array.isArray(pose.behavior_events)){
+ $('pose-review').hidden=false;
+ $('pose-note').textContent='稀疏抽帧的姿态候选，不区分师生；人数是单个采样画面的峰值，不是人数或行为次数统计。腿部可观察 '+(pose.leg_visible_windows||0)+' / '+(pose.sampled_windows||0)+' 个采样窗口；遮挡时未检出不代表未发生。点击时间回放。';
+ const container=$('pose-events'), events=pose.behavior_events;
+ if(!events.length) container.textContent='未检出候选片段；请结合原视频复核。';
+ for(const e of events.slice(0,200)){
+  const row=document.createElement('p'), button=document.createElement('button');
+  button.type='button';button.textContent=tm(e.start)+' – '+tm(e.end);button.addEventListener('click',()=>go(e.start));
+  row.append(button, document.createTextNode('  '+e.label+'，采样画面最多 '+e.peak+' 人（待核）'));container.append(row);
+ }
+ if(events.length>200){const note=document.createElement('p');note.textContent='仅显示前 200 个候选，共 '+events.length+' 个。';container.append(note)}
+}
+
 V.onerror=()=>$('status').textContent='请点“选择原视频”关联本机可播放的原片。'
 V.onloadedmetadata=()=>$('status').textContent=Math.abs(V.duration-T)>3?'视频时长不符，请核对原片。':''
 const local=location.protocol==='file:';

@@ -167,7 +167,10 @@ def run(video_path, attach_media=True, progress=None):
         _cache_mark(vis_json, cache_key)
     windows = vis["windows"]
     meta['vision'] = {"model": vis.get("model"), "imgsz": vis.get("imgsz"),
-                      "ep": vis.get("ep"), "windows": len(windows)}
+                      "ep": vis.get("ep"), "windows": len(windows),
+                      "behavior_events": vis.get("behavior_events", []),
+                      "leg_visible_windows": sum(bool(w.get("legs_visible")) for w in windows),
+                      "sampled_windows": sum(bool(w.get("sampled_frames")) for w in windows)}
 
     # 6. 融合 → payload
     stage('融合报告', 95, 5)(0.5)
