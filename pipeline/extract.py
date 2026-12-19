@@ -11,29 +11,30 @@ def _run(args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def extract_audio(video_path, wav_path, sr=16000):
-    """抽 16k 单声道 wav，供 VAD/声纹使用。"""
+def extract_audio(video_path, wav_path, sr=16000, enhance=False):
+    """抽 16k 单声道 wav，供 VAD/声纹/ASR 使用。
+
+    enhance=True 时加轻量降噪+高通（CLASSROOM_ENHANCE=1），适合教室混响大场景；
+    默认关闭（避免过度处理损伤人声）。
+    """
     os.makedirs(os.path.dirname(wav_path), exist_ok=True)
-    subprocess.run(
-        [FF, "-hide_banner", "-y", "-i", video_path,
-         "-vn", "-ac", "1", "-ar", "16000", wav_path],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    args = [FF, "-hide_banner", "-y", "-i", video_path,
+            "-vn", "-ac", "1", "-ar", str(sr)]
+    if enhance:
+        args += ["-af", "highpass=f=80,afftdn=nf=-25"]
+    args += [wav_path]
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return wav_path
 
 
 def extract_frames(video_path, out_dir, fps=1):
-    """按 1fps 抽帧（与活动边界 ±2s 精度目标匹配）。"""
+    """按 fps 抽帧（默认 1fps，与活动边界 ±2s 精度目标匹配）。"""
     os.makedirs(out_dir, exist_ok=True)
     subprocess.run(
-        [FF, "-hide_banner", "-y", "-i", _win(video_path),
-         "-vf", "fps=1,scale=960:-2", "-q:v", "5",
+        [FF, "-hide_banner", "-y", "-i", video_path,
+         "-vf", f"fps={fps},scale=960:-2", "-q:v", "5",
          os.path.join(out_dir, "f%06d.jpg")],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     frames = sorted(f for f in os.listdir(out_dir) if f.endswith(".jpg"))
     return [os.path.join(out_dir, f) for f in frames]
-
-
-def _win(path):
-    return path

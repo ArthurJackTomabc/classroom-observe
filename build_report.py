@@ -16,14 +16,13 @@ _TEMPLATE_CACHE = None
 
 
 def _load_template():
-    """加载模板（首次从 codex 原版页面复制为 web/report_template.html）。"""
+    """加载报告模板 web/report_template.html（仓库自带，无需外部复制）。"""
     global _TEMPLATE_CACHE
     if _TEMPLATE_CACHE is not None:
         return _TEMPLATE_CACHE
     if not os.path.exists(TEMPLATE):
-        src = r"D:/DEMO/classroom-report-analysis/report.html"
-        assert os.path.exists(src), "找不到报告页模板"
-        shutil.copyfile(src, TEMPLATE)
+        raise FileNotFoundError(
+            f"找不到报告页模板: {TEMPLATE}（请确认 web/report_template.html 存在）")
     with open(TEMPLATE, encoding="utf-8") as f:
         _TEMPLATE_CACHE = f.read()
     return _TEMPLATE_CACHE

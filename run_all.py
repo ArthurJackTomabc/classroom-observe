@@ -1,8 +1,14 @@
 # -*- coding: utf-8 -*-
-"""一键管道：视频 → 抽轨/抽帧 → ASR → 声纹 → 画面 → 融合 → 单文件报告页。
+"""一键管道：视频 → 抽轨/抽帧 → ASR → 补段 → 声纹 → 画面 → 融合 → 单文件报告页。
 
 用法：python run_all.py <video_path>
 中间产物按 video_id 缓存于 data/cache/，可断点续跑。
+缓存带版本号（pipeline.config.CACHE_VERSION）：改模型/参数后自动失效重算。
+
+v2 变化：
+- ASR 自动检测语言（不再写死中文），课堂热词；VAD 补回 whisper 漏段。
+- 声纹优先 CAM++ 嵌入（缺失回退 log-mel），教师簇重映射为 0。
+- 画面用比例+平滑；活动段平滑+全片覆盖；payload 新增 meta 质量信息。
 """
 import hashlib
 import json
@@ -31,9 +37,33 @@ def _json_dump(obj, p):
 def _duration(video_path):
     import cv2
     cap = cv2.VideoCapture(video_path)
-    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / max(cap.get(cv2.CAP_PROP_FPS), 1)
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开视频: {video_path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 1
+    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / max(fps, 1)
     cap.release()
+    if dur <= 0:
+        raise RuntimeError(f"视频时长异常（0 秒）: {video_path}")
     return float(dur)
+
+
+def _cache_ok(path, version):
+    """缓存存在且版本匹配才命中（sidecar .ver 文件）。"""
+    if not os.path.exists(path):
+        return False
+    ver = path + ".ver"
+    if not os.path.exists(ver):
+        return False
+    try:
+        with open(ver, encoding="utf-8") as f:
+            return f.read().strip() == str(version)
+    except Exception:
+        return False
+
+
+def _cache_mark(path, version):
+    with open(path + ".ver", "w", encoding="utf-8") as f:
+        f.write(str(version))
 
 
 def run(video_path, attach_media=True, progress=None):
@@ -41,10 +71,10 @@ def run(video_path, attach_media=True, progress=None):
     sys.stdout.reconfigure(encoding="utf-8")
     t0 = time.time()
     from pipeline import extract, asr, speaker, vision, fuse, dual_asr
+    from pipeline import config as C
     from build_report import build
 
     def stage(name, base, span):
-        """把子步骤 0~1 回调映射到总进度 base~base+span。"""
         def cb(v=0.0):
             if progress:
                 progress({'stage': name, 'pct': round(base + span * max(0.0, min(1.0, v)), 1)})
@@ -60,47 +90,86 @@ def run(video_path, attach_media=True, progress=None):
     vis_json = os.path.join(CACHE, f"{vid}.vision.json")
     pay_json = os.path.join(REPORTS, f"{vid}.json")
 
+    # Bind all intermediate caches to input bytes and configuration, not just filename.
+    h = hashlib.sha256()
+    with open(video_path, "rb") as source:
+        for chunk in iter(lambda: source.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    settings = (C.CACHE_VERSION, C.WHISPER_MODEL, C.WHISPER_DEVICE, C.WHISPER_COMPUTE,
+                C.WHISPER_BEAM, C.YOLO_MODEL, C.YOLO_IMGSZ, C.YOLO_CONF,
+                C.FRAME_FPS, C.ENHANCE, C.CAMPP_MODEL)
+    cache_key = hashlib.sha256((h.hexdigest() + repr(settings)).encode()).hexdigest()
     dur = _duration(video_path)
     print(f"[run] 视频 {name}, 时长 {dur / 60:.1f} min, id={vid}")
 
-    # 1. 抽轨（16k mono，供声纹/聚类）
+    # 1. 抽轨（16k mono，供声纹/聚类/ASR）
     p1 = stage('抽轨抽帧', 0, 8)
     t = time.time()
-    extract.extract_audio(video_path, wav)
+    extract.extract_audio(video_path, wav, enhance=C.ENHANCE)
     print(f"[run] 音轨完成, {time.time() - t:.0f}s")
     p1(0.5)
 
-    # 2. ASR（faster-whisper small int8 GPU，带缓存）
-    if os.path.exists(asr_json):
-        segs = _json_load(asr_json)
+    # 2. ASR（faster-whisper 自动语言检测，带缓存）
+    lang = None
+    if _cache_ok(asr_json, cache_key):
+        cached_asr = _json_load(asr_json)
+        segs, lang = cached_asr["segments"], cached_asr["lang"]
         print(f"[run] ASR 缓存 {len(segs)} 段")
     else:
         segs = asr.transcribe(video_path, asr_json, progress=stage('语音转写', 8, 47))
-        _json_dump(segs, asr_json)
+        lang = getattr(segs, "lang", None)
+        _json_dump({"segments": segs, "lang": lang}, asr_json)
+        _cache_mark(asr_json, cache_key)
+    if lang is None:
+        lang = fuse.detect_lang(segs)
 
-    # 3. 说话人聚类 → rows（+ 第二引擎交叉验证）
+    # 3. VAD 补段（whisper 漏段）→ 合并排序
+    recovered = 0
+    try:
+        extra = dual_asr.recover_gaps(wav, segs, lang=lang)
+        if extra:
+            segs = sorted(list(segs) + extra, key=lambda r: r[0])
+            recovered = len(extra)
+            print(f"[run] 补段 {recovered} 段，合并后 {len(segs)} 段")
+    except Exception as e:
+        print(f"[run] 补段跳过: {e}")
+
+    # 4. 说话人聚类（CAM++ 优先）→ rows（+ 第二引擎交叉验证）
     dual_json = os.path.join(CACHE, f"{vid}.dual.json")
     stage('声纹聚类', 55, 5)(0.3)
-    clusters = speaker.assign_speakers(wav, segs)
+    clusters, _teacher, spk_info = speaker.assign_speakers_ex(wav, segs)
     stage('声纹聚类', 55, 5)(1)
-    dual = dual_asr.transcribe_segments(wav, segs, dual_json,
-                                        progress=stage('二次转写', 60, 8))
-    rows, meta = fuse.tag_rows(segs, clusters, dual)
+    if lang == "zh":
+        if not _cache_ok(dual_json, cache_key) and os.path.exists(dual_json):
+            os.remove(dual_json)
+        dual = dual_asr.transcribe_segments(wav, segs, dual_json,
+                                            progress=stage('二次转写', 60, 8))
+        _cache_mark(dual_json, cache_key)
+    else:
+        dual = None
+    rows, meta = fuse.tag_rows(segs, clusters, dual, lang=lang)
+    meta['speaker'] = spk_info
+    meta['recovered'] = recovered
     print(f"[run] rows {len(rows)} 段, 教师 {sum(1 for r in rows if r[3])}, "
           f"语言 {meta['lang']}, 双引擎一致率 {meta['agree']}")
 
-    # 4. 画面识别（1fps → 每 2s 窗口）
-    have_frames = os.path.isdir(frames_dir) and len(os.listdir(frames_dir)) > int(dur) - 5
-    if not have_frames:
-        extract.extract_frames(video_path, frames_dir, fps=1)
-    if os.path.exists(vis_json):
+    # 5. 画面识别（抽帧 → 每 2s 窗口）
+    if not _cache_ok(frames_dir, cache_key):
+        import shutil
+        shutil.rmtree(frames_dir, ignore_errors=True)
+        extract.extract_frames(video_path, frames_dir, fps=C.FRAME_FPS)
+        _cache_mark(frames_dir, cache_key)
+    if _cache_ok(vis_json, cache_key):
         vis = _json_load(vis_json)
         print(f"[run] 画面指标使用缓存 {len(vis['windows'])} 窗口")
     else:
         vis = vision.analyze(frames_dir, dur, vis_json, progress=stage('画面识别', 68, 27))
+        _cache_mark(vis_json, cache_key)
     windows = vis["windows"]
+    meta['vision'] = {"model": vis.get("model"), "imgsz": vis.get("imgsz"),
+                      "ep": vis.get("ep"), "windows": len(windows)}
 
-    # 5. 融合 → payload
+    # 6. 融合 → payload
     stage('融合报告', 95, 5)(0.5)
     acts = fuse.build_acts(rows, windows, dur, meta)
     payload = fuse.build_payload(name, dur, rows, acts, vid, f"media/{name}", meta)
@@ -111,7 +180,7 @@ def run(video_path, attach_media=True, progress=None):
         stat[key] = stat.get(key, 0) + 1
     print(f"[run] acts {len(acts)} 段: {stat}")
 
-    # 6. 报告页
+    # 7. 报告页
     html = build(payload, video_path if attach_media else None)
     stage('融合报告', 95, 5)(1)
     print(f"[run] 报告 → {html}")

@@ -4679,8 +4679,9 @@ const act=[0,1,2,3,4,13],q=[5,6],lang=[7,8,9,10,11,12]
 function options(keys,k){return keys.map(v=>'<option value="'+v+'" '+(v==k?'selected':'')+'>'+ (L[v]||'无标签')+'</option>').join('')}
 $('filter').innerHTML='<option value="a">所有活动</option><option value="r">所有语音</option><option value="q">所有教学提问</option><option value="l">六类教学用语</option>'+options([...act,...q,...lang],-5)
 $('title').textContent=document.title=D.title+' · 课堂分析'
-$('file').textContent=D.name+'　/　'+tm(T)+'　/　'+(D.notes.length?'已抽帧核对主要活动':'自动初判 · 请核对')
+$('file').textContent=D.name+'　/　'+tm(T)+'　/　'+(D.notes.length?'已抽帧核对主要活动':'自动初判 · 请核对')+((D.meta&&D.meta.lang)?'　/　'+(D.meta.lang==='en'?'英语课':'中文课')+(D.meta.agree!=null?'　/　双引擎一致率 '+(D.meta.agree*100).toFixed(0)+'%':'')+(D.meta.recovered?'　/　补段 '+D.meta.recovered+' 段':'')+(D.meta.speaker&&D.meta.speaker.backend==='campp'?'　/　声纹 CAM++':''):'')
 $('method').textContent=D.notes.length?'本课结合语音转写、教师指令和关键帧核对主要活动与部分提问。切换点精确到约秒，数学术语和人名可能转写有误。观察建议基于初次核对。':'本次由本地语音识别、说话人相似度和中文规则自动分析。活动结合教师指令、主讲停顿与画面姿态识别（举手、伏案、起立与场景切换，判断依据见各活动段）。建议先核对长停顿与活动边界。'
+if(D.meta&&D.meta.speaker_unknown&&D.meta.speaker_unknown.length) $('method').textContent+=' 声音不足以判定身份 '+D.meta.speaker_unknown.length+' 段；这些段目前按非教师显示，请逐段复核，不应直接作为师生统计依据。';
 V.onerror=()=>$('status').textContent='请点“选择原视频”关联本机可播放的原片。'
 V.onloadedmetadata=()=>$('status').textContent=Math.abs(V.duration-T)>3?'视频时长不符，请核对原片。':''
 const local=location.protocol==='file:';

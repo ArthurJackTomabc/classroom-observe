@@ -1,15 +1,18 @@
-# 课堂观察 · 复刻版依赖（Python 3.12）
-fastapi
+# 课堂观察 · v2 依赖（Python 3.10+，推荐 3.12）
+fastapi>=0.115
 uvicorn
 numpy
 opencv-python
 scikit-learn
 # GPU 推理：Windows 用 DirectML；Linux/NVIDIA 可换 onnxruntime-gpu
-onnxruntime-directml
-# ASR 双引擎
+onnxruntime-directml; platform_system == "Windows"
+onnxruntime; platform_system != "Windows"
+# ASR 双引擎（CAM++ 声纹也走 onnxruntime，无新依赖）
 faster-whisper
 sherpa-onnx
 # ffmpeg（imageio-ffmpeg 自带二进制，供抽轨/抽帧调用）
 imageio-ffmpeg
 # 仅测试脚本 make_en_test.py 需要（合成英语测试片）
 edge-tts
+# 可选：画面 s 模型导出需要（yolo11s-pose.pt → onnx）
+# ultralytics

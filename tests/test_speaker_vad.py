@@ -1,0 +1,95 @@
+# -*- coding: utf-8 -*-
+"""speaker + vad 单测（合成 wav，无模型依赖）。运行：python tests/test_speaker_vad.py"""
+import sys, os, wave, tempfile
+import numpy as np
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+from pipeline import speaker, vad
+
+SR = 16000
+
+
+def _tone(freq, dur, amp=0.3):
+    t = np.arange(int(dur * SR)) / SR
+    return (amp * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+
+def _write_wav(path, y):
+    pcm = (np.clip(y, -1, 1) * 32767).astype(np.int16)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes(pcm.tobytes())
+
+
+def test_vad_regions():
+    # 0-2s 有声(200Hz)，2-4s 静音，4-6s 有声(300Hz)
+    y = np.concatenate([_tone(200, 2), np.zeros(2 * SR, dtype=np.float32), _tone(300, 2)])
+    regs = vad.vad_regions(y)
+    assert len(regs) >= 2, regs
+    assert regs[0][0] < 0.5 and regs[0][1] > 1.5, regs
+    print("ok vad_regions", regs)
+
+
+def test_uncovered_speech():
+    y = np.concatenate([_tone(200, 2), np.zeros(2 * SR, dtype=np.float32), _tone(300, 2)])
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        path = f.name
+    _write_wav(path, y)
+    try:
+        # whisper 只覆盖了 0-2s，4-6s 应被检出为漏段（秒级分辨率，允许 ±1s）
+        gaps = vad.uncovered_speech(path, [[0, 2, "hello"]], min_gap=1.2)
+        assert len(gaps) >= 1 and 2.5 <= gaps[0][0] <= 4.5, gaps
+        # 全覆盖时无漏段
+        gaps2 = vad.uncovered_speech(path, [[0, 2, "a"], [4, 6, "b"]], min_gap=1.2)
+        assert gaps2 == [], gaps2
+    finally:
+        os.remove(path)
+    print("ok uncovered_speech")
+
+
+def test_speaker_teacher_remap():
+    # 教师(150Hz)讲 4 段共 12s，学生(400Hz)讲 2 段共 4s → 教师簇必须重映射为 0
+    parts, segs, t = [], [], 0.0
+    for dur in (3, 3, 3, 3):  # 教师
+        parts.append(_tone(150, dur))
+        segs.append([t, t + dur, "teacher"])
+        t += dur
+    for dur in (2, 2):  # 学生
+        parts.append(_tone(400, dur))
+        segs.append([t, t + dur, "student"])
+        t += dur
+    y = np.concatenate(parts)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        path = f.name
+    _write_wav(path, y)
+    try:
+        clusters, teacher, info = speaker.assign_speakers_ex(path, segs)
+        assert teacher == 0
+        # 前 4 段（教师）应为 0，后 2 段应为 1（或 -1，但不能是 0）
+        assert clusters[:4] == [0, 0, 0, 0], clusters
+        assert clusters[4:] == [1, 1], clusters
+        print("ok speaker_teacher_remap", clusters, info)
+    finally:
+        os.remove(path)
+
+
+if __name__ == "__main__":
+    test_vad_regions()
+    test_uncovered_speech()
+    test_speaker_teacher_remap()
+    print("ALL PASS")
+
+
+def test_fractional_gap_and_bounds():
+    y = _tone(200, 6)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        path = f.name
+    _write_wav(path, y)
+    try:
+        gaps = vad.uncovered_speech(path, [[0, 1.8, "a"], [3.2, 6, "b"]])
+        assert len(gaps) == 1 and gaps[0][0] <= 1.8 and gaps[0][1] >= 3.2, gaps
+        assert all(0 <= a < b <= 6 for a, b in gaps)
+    finally:
+        os.remove(path)
