@@ -110,45 +110,51 @@ async def uploads(request: Request, filename: str = "", attach_to: str = ""):
     name = _save_name(filename)
     if name is None:
         return JSONResponse({"detail": "不支持的文件格式"}, status_code=400)
+    ext = os.path.splitext(name)[1].lower()
     clen = request.headers.get("content-length")
     if clen and (not clen.isdecimal() or int(clen) > MAX_UPLOAD):
         return JSONResponse({"detail": "单个视频不能超过 2GB"}, status_code=413)
     dst = os.path.join(MEDIA, name)
     os.makedirs(MEDIA, exist_ok=True)
-    # Never overwrite an existing video/report or a queued job with the same name.
-    if os.path.exists(dst):
-        stem, ext = os.path.splitext(name)
-        name = f"{stem}_{uuid.uuid4().hex[:8]}{ext}"
-        dst = os.path.join(MEDIA, name)
+    # 流式写入临时文件，同时计算内容 sha256（同内容 → 稳定指纹 → 幂等）
+    import hashlib as _hl
+    tmp = os.path.join(MEDIA, f"_tmp_{uuid.uuid4().hex[:8]}{ext}")
+    sha = _hl.sha256()
     size = 0
-    with open(dst, "wb") as w:
+    with open(tmp, "wb") as w:
         async for chunk in request.stream():
             size += len(chunk)
             if size > MAX_UPLOAD:
                 w.close()
-                os.remove(dst)
+                os.remove(tmp)
                 return JSONResponse({"detail": "单个视频不能超过 2GB"}, status_code=413)
+            sha.update(chunk)
             w.write(chunk)
     if size == 0:
-        os.remove(dst)
+        os.remove(tmp)
         return JSONResponse({"detail": "上传内容为空"}, status_code=400)
+    stem = os.path.splitext(name)[0]
+    dst = os.path.join(MEDIA, f"{stem}_{sha.hexdigest()[:8]}{ext}")
     # 时长上限校验（过长直接拒绝，避免占满 GPU 队列）
     try:
         from run_all import _duration
-        dur = _duration(dst)
+        dur = _duration(tmp)
         if dur > MAX_DURATION:
-            os.remove(dst)
+            os.remove(tmp)
             return JSONResponse({"detail": "视频超过 3 小时上限"}, status_code=400)
     except Exception:
-        os.remove(dst)
+        os.remove(tmp)
         return JSONResponse({"detail": "无法读取视频"}, status_code=400)
     if attach_to:
+        os.replace(tmp, dst)
         p = _report_json(attach_to)
         if p is None:
+            os.remove(dst)
             return JSONResponse({"detail": "报告不存在"}, status_code=404)
-        from run_all import _duration
-        dur = _duration(dst)
+        from run_all import _duration as _dur2
+        dur = _dur2(dst)
         if abs(dur - (p.get("dur") or 0)) > 3:
+            os.remove(dst)
             return JSONResponse({"detail": f"视频时长不符（{int(dur // 60)}分{int(dur % 60)}秒，报告为 {int((p.get('dur') or 0) // 60)}分{int((p.get('dur') or 0) % 60)}秒），请确认是同一节课原片。"}, status_code=400)
         p["name"] = name
         p["src"] = f"media/{name}"
@@ -157,9 +163,17 @@ async def uploads(request: Request, filename: str = "", attach_to: str = ""):
         from build_report import build
         build(p, dst)
         return {"report_id": attach_to}
-    vid = __import__("hashlib").md5(name.encode()).hexdigest()[:32]
+    # 内容指纹幂等：同内容视频已出报告 → 直接返回，不重复解析
+    vid = __import__("hashlib").md5(os.path.basename(dst).encode()).hexdigest()[:32]
+    if os.path.exists(os.path.join(REPORTS, f"{vid}.json")):
+        os.remove(tmp)
+        return {"report_id": vid, "cached": True}
+    if not os.path.exists(dst):
+        os.replace(tmp, dst)
+    else:
+        os.remove(tmp)          # 同内容文件已在（解析中/上次未出报告），复用现有文件
     tid = uuid.uuid4().hex[:32]
-    TASKS[tid] = {"id": tid, "path": dst, "filename": name, "status": "queued",
+    TASKS[tid] = {"id": tid, "path": dst, "filename": os.path.basename(dst), "status": "queued",
                   "percent": 0, "error": "", "report_id": None, "ts": time.time()}
     _save_tasks()
     _QUEUE.put(tid)
