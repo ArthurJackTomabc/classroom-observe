@@ -1,0 +1,572 @@
+# -*- coding: utf-8 -*-
+"""活动识别 v4：转写驱动的指令事件 + 多证据状态机。
+
+旧版（fuse._assign_gap）的问题是把活动判定做成“教师静默间隙 + 关键词
+硬优先级”：自主学习与随堂测试画面几乎一样，只能靠老师指令的语义区分，
+关键词必然系统性混淆；教师在活动期间插话又会把整段吞成教师授课。
+
+新版把课堂活动看作教师组织出来的状态：
+1. 指令事件抽取：从教师转写中抽取活动开始/结束事件（类型、预计时长），
+   带否定、将来时、假设语境防护；可选接入 OpenAI 兼容的语义模型
+   （本地 Ollama 或云端 API，由环境变量配置，默认关闭、纯规则运行）。
+2. 窗口证据打分：每 5 秒窗口融合教师/学生语音、学生碎语密度、
+   伏案比例、讲台区人数、站立人数等证据。
+3. 状态机解码：Viterbi + 转移惩罚，活动状态持续到结束指令或新指令，
+   教师中途插话（巡视指导、提醒时间）不再切碎活动段。
+
+输出与旧版兼容：acts = [[start, end, act_idx, reason], ...]，全片覆盖。
+act_idx: 0 教师授课 1 上台分享 2 自主学习 3 小组讨论 4 随堂测试 13 其他待核
+"""
+import json
+import os
+import re
+import urllib.request
+
+LECTURE, STAGE, SELF, DISCUSS, TEST, OTHER = 0, 1, 2, 3, 4, 13
+STATES = [LECTURE, STAGE, SELF, DISCUSS, TEST, OTHER]
+ACT_NAME = {0: '教师授课', 1: '上台分享', 2: '自主学习', 3: '小组讨论',
+            4: '随堂测试', 13: '其他待核'}
+_NAME2ACT = {v: k for k, v in ACT_NAME.items()}
+_NAME2ACT.update({'lecture': 0, 'stage': 1, 'presentation': 1, 'self': 2,
+                  'self_study': 2, 'discussion': 3, 'discuss': 3, 'test': 4,
+                  'quiz': 4, 'other': 13})
+
+WIN = 5.0
+# 无明确时长时指令的默认有效期（秒）：活动状态在此期间保持先验，之后衰减
+_DEFAULT_TTL = {STAGE: 300, SELF: 480, DISCUSS: 420, TEST: 720}
+_TRANSITION = 1.8
+
+# ---------------- 指令语义模式（强/中两档，带语境防护） ----------------
+# 每条: (正则, 强度)。强模式是明确的活动组织指令，中模式需要画面/语音佐证。
+_ZH_PATTERNS = {
+    TEST: [
+        (r'随堂(测试|测验|检测)|小测(验)?|当堂(测试|检测)|闭卷', 1.5),
+        (r'(开始|现在)(考试|答题|测试)|考试开始|限时.{0,8}(完成|答题|做完|做)', 1.5),
+        (r'不许(交流|讨论|说话|商量)|禁止(交流|讨论|说话)|独立答题', 1.4),
+        (r'发(一下)?(试卷|卷子)|试卷发(下去|给大家)|交卷', 1.3),
+        (r'(自己|先)(测一下|测试一下|检测一下)|测一下大家|检测一下大家', 1.1),
+    ],
+    SELF: [
+        (r'自主学习|自学(一下)?|自己先(看|想|思考|读|做|完成|整理)', 1.5),
+        (r'先自己(看|想|思考|读|做|完成|整理|消化)|独立(思考|完成|做|阅读)', 1.5),
+        (r'自己(看|读|想|思考|整理|消化|完成|做)(一下|一会|几分钟)?', 1.2),
+        (r'看书|阅读(课本|教材|材料)|预习一下|整理消化|消化一下', 1.1),
+        (r'完成(这道|下面的|练习)|做一做|动手做|算一算|练习题', 0.7),
+        (r'自己(改正|订正|检查|改一下)|给大家.{0,6}分钟.{0,8}(整理|消化|思考|看|做)', 1.3),
+        (r'给(大家|你们|你).{0,4}时间(做|思考|完成|看)', 1.0),
+    ],
+    DISCUSS: [
+        (r'小组(讨论|探讨|交流|合作)|分组讨论|四人小组|小组内', 1.5),
+        (r'同桌(之间)?(交流|讨论|说|商量)|前后桌(交流|讨论|商量)', 1.5),
+        (r'(互相|相互)(说一说|交流|讨论|商量)|讨论一下|交流一下|商量一下', 1.3),
+        (r'(现在|可以|开始)讨论|讨论吧', 1.3),
+        (r'两个人(说|交流|讨论)|和同桌|跟同桌', 1.1),
+    ],
+    STAGE: [
+        (r'上台(讲|分享|展示|来)?|到(前面|讲台).{0,6}(讲|分享|展示|写)', 1.5),
+        (r'上来(讲|写|分享|展示|做|完成)|上黑板|到黑板上|板演', 1.5),
+        (r'给大家(讲一讲|讲讲|分享|展示)|当(小)?老师.{0,4}讲', 1.4),
+        (r'请.{0,10}(讲一讲|分享一下|展示一下|汇报一下)', 1.1),
+        (r'小组代表.{0,6}(讲|汇报|分享)|代表.{0,4}汇报', 1.1),
+    ],
+}
+_EN_PATTERNS = {
+    TEST: [
+        (r'\b(quiz|test|exam)\b.{0,20}\b(start|begin|now)\b|\bstart\b.{0,12}\b(quiz|test|exam)\b', 1.5),
+        (r'\bno (talking|discussing|discussion)\b|\bwork (silently|independently) on (the )?(quiz|test)\b', 1.4),
+        (r'\byou have \d+ minutes\b.{0,30}\b(finish|complete|answer)\b', 1.2),
+    ],
+    SELF: [
+        (r'\b(on your own|by yourselves|independently|self[- ]study)\b', 1.4),
+        (r'\bread\b.{0,20}\b(page|text|passage|book)\b|\bthink (about it )?on your own\b', 1.2),
+        (r'\b(work on|complete|do)\b.{0,16}\b(exercise|practice|problem)', 0.8),
+    ],
+    DISCUSS: [
+        (r'\b(group work|work in groups|in your groups|pair work)\b', 1.5),
+        (r'\bdiscuss\b.{0,24}\b(partner|group|each other)\b|\btalk (to|with) your partner\b', 1.5),
+        (r'\bdiscuss (this|it|the question)\b', 1.2),
+    ],
+    STAGE: [
+        (r'\bcome (up )?to the front\b|\bcome up and (show|present|write|explain)\b', 1.5),
+        (r'\b(on|at) the (black)?board\b.{0,16}\b(write|show|explain)\b|\bpresent (your|to the class)\b', 1.3),
+        (r'\bshow us\b.{0,20}\b(how|your)\b|\bshare with the class\b', 1.1),
+    ],
+}
+_PATTERNS = {'zh': _ZH_PATTERNS, 'en': _EN_PATTERNS}
+
+_ZH_END = r'时间到|停笔|交卷|讨论结束|先停(一下)?|停下来|看这里|眼睛看|请坐|回(到)?座位|差不多了|做完了吗|讨论完了吗|有答案了吗'
+_EN_END = r"\btime'?s up\b|\bstop (writing|discussing|talking)\b|\bpencils down\b|\beyes (on me|up here)\b|\bback to your seats\b|\bsit down\b"
+_END_PAT = {'zh': _ZH_END, 'en': _EN_END}
+
+# 将来时/假设/讲规则语境：命中且无“现在开始”类即时标记时，不构成活动指令
+_ZH_GUARD = r'下节课|下一次|下次|以后|将来|课后|回家|明天|考试的时候|考试时|如果.{0,12}(考试|测试|讨论)|假如'
+_EN_GUARD = r'\bnext (class|lesson|time)\b|\bhomework\b|\bif you\b.{0,24}\b(exam|test)\b|\bwhen you take\b'
+_GUARD_PAT = {'zh': _ZH_GUARD, 'en': _EN_GUARD}
+_ZH_NOW = r'现在|开始|先|给大家|给你们|限时|分钟|一下'
+_EN_NOW = r'\bnow\b|\bstart\b|\bfirst\b|\bminutes?\b'
+_NOW_PAT = {'zh': _ZH_NOW, 'en': _EN_NOW}
+
+_ZH_NEG_DISCUSS = r'(不许|不要|禁止|不能|别)(交流|讨论|说话|商量)'
+_ZH_NEG_SELF = r'(不要|先别|别)自己(做|想|看)'
+
+_CN_NUM = {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5,
+           '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}
+
+
+def _parse_duration(text, lang):
+    """从指令文本解析预计时长（秒），无则 None。"""
+    if lang == 'en':
+        m = re.search(r'(\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?)\b', text.lower())
+        if m:
+            v = float(m.group(1))
+            return v * 60 if m.group(2).startswith('min') else v
+        if re.search(r'\ba few minutes\b', text.lower()):
+            return 180.0
+        return None
+    m = re.search(r'(\d+(?:\.\d+)?)\s*(分钟|分|秒)', text)
+    if m:
+        v = float(m.group(1))
+        return v if m.group(2) == '秒' else v * 60
+    m = re.search(r'([一二两三四五六七八九十]+)\s*(分钟|分|秒)', text)
+    if m:
+        s = m.group(1)
+        if s == '十':
+            v = 10
+        elif len(s) == 2 and s[0] == '十':
+            v = 10 + _CN_NUM.get(s[1], 0)
+        elif len(s) == 2 and s[1] == '十':
+            v = _CN_NUM.get(s[0], 1) * 10
+        else:
+            v = _CN_NUM.get(s[-1], 0)
+        return float(v if m.group(2) == '秒' else v * 60) or None
+    if '几分钟' in text:
+        return 180.0
+    if '一会儿' in text or '一会' in text:
+        return 120.0
+    return None
+
+
+def _clause(text, pos):
+    """取匹配位置所在分句作为指令证据，避免长段教师独白整段进报告。"""
+    if pos is None or pos >= len(text):
+        return text[:60]
+    start = max(text.rfind(c, 0, pos) for c in '。！？；，,.!?;') + 1
+    ends = [text.find(c, pos) for c in '。！？；，,.!?;']
+    ends = [e for e in ends if e != -1]
+    end = min(ends) if ends else len(text)
+    clause = text[start:end].strip()
+    if len(clause) > 40:  # 无标点长段：截取匹配点附近
+        rel = max(pos - start, 0)
+        clause = clause[max(0, rel - 8):rel + 32]
+    return clause or text[:40]
+
+
+def _teacher_utterances(rows, dual):
+    """相邻教师段（间隔<2.5s）合并为一句指令单元，附第二引擎文本。"""
+    utts = []
+    for i, r in enumerate(rows):
+        if not r[3]:
+            continue
+        t2 = ''
+        if dual:
+            t2 = dual.get(str(i), dual.get(i, '')) or ''
+            if isinstance(t2, dict):
+                t2 = t2.get('text', '')
+        if (utts and r[0] - utts[-1]['end'] < 2.5
+                and r[1] - utts[-1]['start'] < 30
+                and len(utts[-1]['text']) < 120):
+            utts[-1]['end'] = r[1]
+            utts[-1]['text'] += r[2]
+            if t2:
+                utts[-1]['dual'] += t2
+        else:
+            utts.append({'start': r[0], 'end': r[1], 'text': r[2], 'dual': t2})
+    return utts
+
+
+def extract_instruction_events(rows, dual=None, lang='zh'):
+    """教师转写 → 指令事件列表。
+
+    事件: {start, end, act, kind: 'start'|'end', strength, expected, text,
+           queued_from}。queued_from 非空表示顺序指令的后一项
+    （“先独立思考，然后小组讨论”），其先验从该时刻起才生效。
+    """
+    pats = _PATTERNS.get(lang, _ZH_PATTERNS)
+    events = []
+    for u in _teacher_utterances(rows, dual):
+        text = u['text']
+        probe = (text + ' ' + u['dual']).lower() if lang == 'en' else text + u['dual']
+        end_m = re.search(_END_PAT[lang], probe, re.I)
+        if end_m:
+            events.append({'start': u['start'], 'end': u['end'], 'act': None,
+                           'kind': 'end', 'strength': 1.0, 'expected': None,
+                           'text': _clause(text, end_m.start()),
+                           'queued_from': None})
+        # 语境防护：将来时/假设/讲规则，且无即时标记 → 不是正在组织的活动
+        if (re.search(_GUARD_PAT[lang], probe, re.I)
+                and not re.search(_NOW_PAT[lang], probe, re.I)):
+            continue
+        hits = []  # (act, strength, pos)
+        for act, plist in pats.items():
+            best = None
+            for pat, strength in plist:
+                m = re.search(pat, probe, re.I)
+                if m and (best is None or strength > best[1]):
+                    best = (act, strength, m.start())
+            if best:
+                hits.append(best)
+        if lang == 'zh':
+            if re.search(_ZH_NEG_DISCUSS, probe):
+                hits = [h for h in hits if h[0] != DISCUSS]
+            if re.search(_ZH_NEG_SELF, probe):
+                hits = [h for h in hits if h[0] != SELF]
+            if re.search(r'(通过|刚才|刚刚|已经).{0,12}(小组)?(讨论|探讨|交流)', probe):
+                hits = [h for h in hits if h[0] != DISCUSS]
+            if re.search(r'(通过|刚才|刚刚|已经).{0,12}(测试|测验|分享|展示)', probe):
+                hits = [h for h in hits if h[0] not in (TEST, STAGE)]
+        if not hits:
+            continue
+        hits.sort(key=lambda h: h[2])
+        expected = _parse_duration(probe, lang)
+        seq = bool(re.search(r'先.{0,40}(然后|再|接着|之后)', probe)) or \
+            bool(re.search(r'\bfirst\b.{0,60}\bthen\b', probe, re.I))
+        if seq and len(hits) >= 2:
+            # 顺序指令：第一项立即生效，后续项排队（至少间隔 60s 或前项预计时长）
+            first = hits[0]
+            events.append({'start': u['start'], 'end': u['end'], 'act': first[0],
+                           'kind': 'start', 'strength': first[1],
+                           'expected': expected if len(hits) == 1 else None,
+                           'text': _clause(text, first[2]), 'queued_from': None})
+            for act, strength, pos in hits[1:]:
+                events.append({'start': u['start'], 'end': u['end'], 'act': act,
+                               'kind': 'start', 'strength': strength * 0.9,
+                               'expected': expected, 'text': _clause(text, pos),
+                               'queued_from': u['end'] + 60})
+        else:
+            act, strength, pos = max(hits, key=lambda h: h[1])
+            events.append({'start': u['start'], 'end': u['end'], 'act': act,
+                           'kind': 'start', 'strength': strength,
+                           'expected': expected, 'text': _clause(text, pos),
+                           'queued_from': None})
+    return events
+
+
+# ---------------- 可选语义模型抽取（OpenAI 兼容接口，默认关闭） ----------------
+
+def _parse_llm_events(raw, dur):
+    """解析语义模型返回的 JSON 事件并校验，非法条目丢弃。"""
+    if not raw:
+        return []
+    m = re.search(r'\[.*\]', raw, re.S)
+    if not m:
+        return []
+    try:
+        items = json.loads(m.group(0))
+    except (ValueError, TypeError):
+        return []
+    out = []
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict):
+            continue
+        act = _NAME2ACT.get(str(it.get('activity', '')).strip().lower(),
+                            _NAME2ACT.get(str(it.get('activity', '')).strip()))
+        kind = it.get('kind', 'start')
+        try:
+            start = float(it.get('start', 0))
+            end = float(it.get('end', start))
+        except (TypeError, ValueError):
+            continue
+        if kind == 'start' and act not in (STAGE, SELF, DISCUSS, TEST):
+            continue
+        if not (0 <= start <= dur) or end < start:
+            continue
+        exp = it.get('expected_seconds')
+        out.append({'start': start, 'end': min(end, dur),
+                    'act': act if kind == 'start' else None, 'kind': kind,
+                    'strength': max(0.3, min(1.6, float(it.get('confidence', 1.0)) * 1.4)),
+                    'expected': float(exp) if exp else None,
+                    'text': str(it.get('evidence', ''))[:120],
+                    'queued_from': None})
+    return out
+
+
+def _llm_events(rows, dur):
+    """配置了 CLASSROOM_LLM_* 时用语义模型抽取指令事件；失败返回 None 走规则。
+
+    注意：会把转写文本发送到所配置的接口。本地部署（Ollama 等）不出网；
+    配置云端 API 前请确认学校/家长授权与数据合规。
+    """
+    base = os.environ.get('CLASSROOM_LLM_BASE_URL', '').rstrip('/')
+    model = os.environ.get('CLASSROOM_LLM_MODEL', '')
+    if not base or not model:
+        return None
+    lines = [f"[{r[0]:.0f}-{r[1]:.0f}][{'教师' if r[3] else '学生'}]{r[2]}"
+             for r in rows if r[2].strip()]
+    prompt = (
+        '下面是一节课的语音转写（带时间与说话人）。请抽取教师组织课堂活动的指令事件，'
+        '只输出 JSON 数组，不要解释。每项字段：start（指令开始秒）, end（指令结束秒）, '
+        'activity（上台分享/自主学习/小组讨论/随堂测试）, kind（start 或 end，'
+        'end 表示活动结束指令）, expected_seconds（教师提到的预计时长秒数，没有则 null）, '
+        'confidence（0-1）, evidence（原话摘录）。'
+        '注意区分：独立完成练习是自主学习不是测试；限时答题/不许交流是随堂测试；'
+        '请看黑板是授课不是上台分享；提到下节课/考试规则/假设情形不算正在组织的活动；'
+        '“先独立思考然后小组讨论”是两个先后事件。\n\n' + '\n'.join(lines))
+    body = json.dumps({'model': model, 'temperature': 0,
+                       'messages': [{'role': 'user', 'content': prompt}]}).encode()
+    req = urllib.request.Request(base + '/chat/completions', data=body,
+                                 headers={'Content-Type': 'application/json'})
+    key = os.environ.get('CLASSROOM_LLM_API_KEY', '')
+    if key:
+        req.add_header('Authorization', 'Bearer ' + key)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        raw = data['choices'][0]['message']['content']
+    except Exception as e:
+        print(f'[activity] 语义模型抽取失败，回退规则: {e}')
+        return None
+    events = _parse_llm_events(raw, dur)
+    return events or None
+
+
+def _merge_events(rule_events, llm_events):
+    """语义模型事件优先；规则事件中与其不冲突的结束事件保留。"""
+    if not llm_events:
+        return rule_events, 'rules'
+    merged = list(llm_events)
+    for e in rule_events:
+        if e['kind'] == 'end' and not any(
+                m['kind'] == 'end' and abs(m['start'] - e['start']) < 20
+                for m in merged):
+            merged.append(e)
+    merged.sort(key=lambda e: e['start'])
+    return merged, 'llm+rules'
+
+
+# ---------------- 窗口证据与状态机解码 ----------------
+
+def _window_features(rows, windows, a, b):
+    span = max(b - a, 1e-6)
+    t_speech = s_speech = 0.0
+    stu_segs, stu_short, t_segs = 0, 0, 0
+    for r in rows:
+        ov = min(r[1], b) - max(r[0], a)
+        if ov <= 0:
+            continue
+        if r[3]:
+            t_speech += ov
+            t_segs += 1
+        else:
+            s_speech += ov
+            stu_segs += 1
+            if r[1] - r[0] <= 6:
+                stu_short += 1
+    ws = [w for w in windows if a - 2 <= w.get('t0', 0) < b]
+
+    def med(key, default=0.0):
+        vals = sorted(w[key] for w in ws if w.get(key) is not None)
+        return vals[len(vals) // 2] if vals else default
+
+    return {
+        'teacher_ratio': min(t_speech / span, 1.0),
+        'student_ratio': min(s_speech / span, 1.0),
+        'stu_segs': stu_segs,
+        't_segs': t_segs,
+        'stu_short_ratio': stu_short / stu_segs if stu_segs else 0.0,
+        'silence': max(0.0, 1.0 - (t_speech + s_speech) / span),
+        'write_ratio': med('write_ratio'),
+        'handup_ratio': med('handup_ratio'),
+        'standing': med('standing'),
+        'n_teacher_zone': med('n_teacher_zone'),
+        'cut': min((w.get('cut', 1.0) for w in ws), default=1.0),
+    }
+
+
+def _instruction_priors(events, t):
+    """时刻 t 各活动状态的指令先验分。最新指令覆盖旧指令，结束指令清零。"""
+    active = None  # (act, strength, active_from, expiry)
+    lecture_boost = 0.0
+    def _eff(e):
+        return e['start'] if e['kind'] == 'end' else (e['queued_from'] or e['end'])
+    for e in sorted(events, key=_eff):
+        if e['kind'] == 'end':
+            if e['start'] <= t:
+                if active and e['start'] >= active[2] - 1:
+                    active = None
+                if t - e['start'] < 30:
+                    lecture_boost = max(lecture_boost, 1.2)
+            continue
+        start_at = e['queued_from'] if e['queued_from'] else e['end']
+        if start_at <= t:
+            ttl = e['expected'] or _DEFAULT_TTL.get(e['act'], 420)
+            # 预计时长后保留 50% 缓冲，活动常超时
+            active = (e['act'], e['strength'], start_at, start_at + ttl * 1.5)
+    priors = {s: 0.0 for s in STATES}
+    priors[LECTURE] += lecture_boost
+    if active and t < active[3]:
+        act, strength, start_at, expiry = active
+        ttl = expiry - start_at
+        age = t - start_at
+        decay = 1.0 if age < ttl * 0.67 else max(0.25, 1.0 - (age / ttl - 0.67))
+        priors[act] += 2.6 * strength * decay
+    return priors, (active[0] if active and t < active[3] else None)
+
+
+def _emission(f, priors):
+    frag = min(f['stu_segs'] / 3.0, 1.0) * (0.4 + 0.6 * f['stu_short_ratio'])
+    alternation = min(f.get('t_segs', 0), f['stu_segs'], 2)
+    dominant = f['student_ratio'] if f['stu_segs'] <= 2 else f['student_ratio'] * 0.5
+    scores = {
+        LECTURE: 0.4 + 3.2 * f['teacher_ratio'] + 0.8 * f['handup_ratio']
+                 + 0.5 * alternation - 1.2 * f['student_ratio'],
+        STAGE: -2.6 + 2.8 * dominant - 1.6 * f['teacher_ratio']
+               + (1.1 if f['n_teacher_zone'] >= 2 else 0.0)
+               + (0.7 if f['standing'] >= 1 else 0.0),
+        SELF: -0.4 + 2.2 * f['write_ratio'] + 1.0 * f['silence']
+              - 1.8 * f['student_ratio'] - 1.2 * f['teacher_ratio'],
+        DISCUSS: -0.9 + 1.7 * frag + 1.5 * f['student_ratio']
+                 - 3.5 * max(0.0, f['student_ratio'] - 0.55)
+                 - 2.6 * f['teacher_ratio'] - 0.6 * alternation
+                 - 0.8 * f['write_ratio'],
+        TEST: -1.0 + 2.4 * f['write_ratio'] + 1.3 * f['silence']
+              - 2.4 * f['student_ratio'] - 1.0 * f['teacher_ratio'],
+        OTHER: -1.3 + 1.7 * f['silence'] * (1.0 - f['write_ratio'])
+               + (0.9 if f['cut'] < 0.5 else 0.0)
+               - 1.5 * f['teacher_ratio'] - 1.5 * f['student_ratio'],
+    }
+    for s in STATES:
+        scores[s] += priors.get(s, 0.0)
+    return scores
+
+
+def _viterbi(emissions):
+    """emissions: 每窗口 {state: score} → 状态序列。"""
+    if not emissions:
+        return []
+    dp = [{s: emissions[0][s] for s in STATES}]
+    back = []
+    for i in range(1, len(emissions)):
+        cur, bk = {}, {}
+        for s in STATES:
+            best_prev, best_val = None, None
+            for p in STATES:
+                val = dp[i - 1][p] - (0.0 if p == s else _TRANSITION)
+                if best_val is None or val > best_val:
+                    best_prev, best_val = p, val
+            cur[s] = best_val + emissions[i][s]
+            bk[s] = best_prev
+        dp.append(cur)
+        back.append(bk)
+    state = max(STATES, key=lambda s: dp[-1][s])
+    seq = [state]
+    for bk in reversed(back):
+        state = bk[state]
+        seq.append(state)
+    return list(reversed(seq))
+
+
+def _reason(act, a, b, feats_list, events):
+    n = max(len(feats_list), 1)
+    avg = lambda k: sum(f[k] for f in feats_list) / n
+    ev = [e for e in events if e['kind'] == 'start' and e['act'] == act
+          and e['end'] <= b and (e['queued_from'] or e['end']) >= a - 90]
+    parts = []
+    if ev:
+        parts.append(f"指令「{ev[-1]['text'][:36]}」")
+    if act == LECTURE:
+        parts.append(f"教师语音占比 {avg('teacher_ratio') * 100:.0f}%")
+    elif act == STAGE:
+        parts.append(f"学生持续发言占比 {avg('student_ratio') * 100:.0f}%")
+        if avg('n_teacher_zone') >= 1.5:
+            parts.append('讲台区多人')
+    elif act == DISCUSS:
+        parts.append(f"学生碎语 {sum(f['stu_segs'] for f in feats_list)} 段")
+    elif act in (SELF, TEST):
+        parts.append(f"伏案比例 {avg('write_ratio') * 100:.0f}%")
+        parts.append(f"静默占比 {avg('silence') * 100:.0f}%")
+    else:
+        parts.append('证据不足，需回放确认')
+    return '；'.join(parts)
+
+
+def build_acts(rows, windows, dur, meta=None):
+    """rows + 画面窗口 → acts（全片覆盖）。指令事件与置信度写入 meta。"""
+    meta = meta if meta is not None else {}
+    lang = meta.get('lang') or 'zh'
+    dual = meta.get('dual') or {}
+    if dur <= 0:
+        return [[0.0, 0.0, OTHER, '时长为零，需回放确认']]
+    rule_events = extract_instruction_events(rows, dual, lang)
+    events, source = _merge_events(rule_events, _llm_events(rows, dur))
+    meta['instruction_events'] = [
+        {k: e[k] for k in ('start', 'end', 'act', 'kind', 'strength',
+                           'expected', 'text')} for e in events]
+    meta['activity_source'] = source
+
+    n_win = max(1, int(dur // WIN) + (1 if dur % WIN else 0))
+    feats, emissions = [], []
+    for i in range(n_win):
+        a, b = i * WIN, min((i + 1) * WIN, dur)
+        f = _window_features(rows, windows or [], a, b)
+        priors, _ = _instruction_priors(events, (a + b) / 2)
+        feats.append(f)
+        emissions.append(_emission(f, priors))
+    seq = _viterbi(emissions)
+
+    # 窗口序列 → 段；<10s 碎段并入相邻更长段
+    segs = []
+    for i, s in enumerate(seq):
+        a, b = i * WIN, min((i + 1) * WIN, dur)
+        if segs and segs[-1][2] == s:
+            segs[-1][1] = b
+            segs[-1][3].append(i)
+        else:
+            segs.append([a, b, s, [i]])
+    changed = True
+    while changed and len(segs) > 1:
+        changed = False
+        for i, seg in enumerate(segs):
+            if seg[1] - seg[0] >= 10:
+                continue
+            left = segs[i - 1] if i > 0 else None
+            right = segs[i + 1] if i < len(segs) - 1 else None
+            if left and (not right or left[1] - left[0] >= right[1] - right[0]):
+                left[1] = seg[1]
+                left[3].extend(seg[3])
+            elif right:
+                right[0] = seg[0]
+                right[3] = seg[3] + right[3]
+            else:
+                break
+            del segs[i]
+            changed = True
+            break
+    # 相邻同标签再合并
+    merged = []
+    for seg in segs:
+        if merged and merged[-1][2] == seg[2]:
+            merged[-1][1] = seg[1]
+            merged[-1][3].extend(seg[3])
+        else:
+            merged.append(seg)
+
+    acts, confidences = [], []
+    for a, b, s, idxs in merged:
+        margins = []
+        for i in idxs:
+            ranked = sorted(emissions[i].values(), reverse=True)
+            margins.append(ranked[0] - ranked[1] if len(ranked) > 1 else ranked[0])
+        margin = sum(margins) / max(len(margins), 1)
+        conf = round(1.0 / (1.0 + pow(2.71828, -margin)), 3)
+        confidences.append(conf)
+        reason = _reason(s, a, b, [feats[i] for i in idxs], events)
+        if conf < 0.62 and s != OTHER:
+            reason += '（低置信，需复核）'
+        acts.append([round(a, 2), round(b, 2), s, reason])
+    if acts:
+        acts[0][0] = 0.0
+        acts[-1][1] = round(dur, 2)
+        for i in range(len(acts) - 1):
+            acts[i][1] = acts[i + 1][0]
+    meta['activity_confidence'] = confidences
+    return acts

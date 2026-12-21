@@ -11,13 +11,12 @@ v3 改进（师生与活动误判）：
 - 声纹可信（CAM++ 且教师占比 ≥0.55）时关闭激进的文本回捞，只保留强口吻兜底；
   log-mel 回退时保留 v2 回捞。修复“教师声纹被聚类错分后又被文本规则乱补”的叠加误差。
 - 提问/用语判定只看主引擎文本 + 双引擎一致的部分：Paraformer 幻觉词不再单独触发标签。
-- 活动判定用学生区比例（vision v3 的 write_ratio/handup_ratio 分母已剔除教师），
-  小组讨论需讨论指令或高学生碎语占比，自主学习需持续伏案。
+- v4 活动判定推倒重来：转写驱动的指令事件 + 多证据状态机，见 pipeline/activity.py。
+  旧版“教师静默间隙 + 关键词硬优先级”已删除。
 """
 import difflib
 import re
 
-import numpy as np
 
 LABELS = ['教师授课', '上台分享', '自主学习', '小组讨论', '随堂测试', '非探究式',
           '探究式', '引导相关', '感受相关', '鼓励语', '评价相关', '一般提问',
@@ -277,232 +276,16 @@ def _rescue_teacher(rows, lang, dual, trust_voiceprint=False):
     return round(sum(sims) / len(sims), 3) if sims else None
 
 
-def _win_stat(windows, a, b):
-    """[a,b) 区间的画面聚合特征（绝对数 + 相对比例）。"""
-    ws = [w for w in windows if a - 2 <= w['t0'] < b]
-    if not ws:
-        return dict(handup=0, write=0, hip_shift=0.0, cut=1.0, n=0,
-                    handup_ratio=0.0, write_ratio=0.0)
-    hips = [w['hip_shift'] for w in ws if w['hip_shift'] is not None]
-    hand_ratios = [w.get('handup_ratio', w['handup'] / max(w['n'], 1)) for w in ws]
-    write_ratios = [w.get('write_ratio', w['write'] / max(w['n'], 1)) for w in ws]
-    return dict(
-        handup=max(w['handup'] for w in ws),
-        write=int(np.median([w['write'] for w in ws])),
-        hip_shift=float(np.median(hips)) if hips else 0.0,
-        cut=min((w['cut'] for w in ws), default=1.0),
-        n=int(np.median([w.get('n_student', w['n']) for w in ws])),
-        handup_ratio=float(np.median(hand_ratios)) if hand_ratios else 0.0,
-        write_ratio=float(np.median(write_ratios)) if write_ratios else 0.0,
-    )
-
-
-def _assign_gap(w, stu_ratio, longest_stu, prev_text, seg_dur, stu_rows, W, lang,
-                next_text='', single_longest=0.0, recent_text=''):
-    """静默/学生间隙 → 活动标签。
-
-    longest_stu: 连续学生发言块时长（间隔<2s 合并）；single_longest: 最长单段。
-    recent_text: 间隙前教师最近一句（讨论/上台指令只看最近一句，避免旧指令残留误判）。
-    口径：座位回答计入教师授课（全班问答）；上台分享需上台指令+长单段或长时间无语音起立；
-    小组讨论需讨论任务指令或多人碎语。画面用比例（班级人数/机位无关）。
-    """
-    ctx = (prev_text + ' ' + next_text).lower()
-    rctx = (recent_text + ' ' + next_text).lower()
-    # 随堂测试：练习指令 + 大量伏案（比例优先，绝对数兜底兼容老 vision）
-    if (w['write_ratio'] >= 0.35 or w['write'] >= 10) and _hit(ctx, W['TASK'], lang):
-        return 4
-    # 小组讨论优先于上台分享：明确讨论指令（最近一句）+ 多人碎语
-    if stu_ratio > 0.35 and (_hit(rctx, W['DISCUSS'], lang)
-                             or (len(stu_rows) >= 6 and longest_stu < 10)):
-        return 3
-    # 上台分享：明确上台指令（最近一句）+ 连续学生语流（呈现常被 VAD 切成多段，用块时长）；
-    # 或无指令但长单段 + 几乎无学生语音的起立特征。
-    # 讨论的多人碎语虽也成块，但其最近指令是 DISCUSS，已在上一分支判为小组讨论。
-    if _hit(rctx, W['STAGE'], lang) and longest_stu >= 10:
-        return 1
-    if single_longest >= 10 and stu_ratio <= 0.1 and seg_dur >= 20:
-        return 1
-    if (w['hip_shift'] is not None and w['hip_shift'] <= -5
-            and stu_ratio <= 0.1 and seg_dur >= 15):
-        return 1
-    if w['write_ratio'] >= 0.20 or w['write'] >= 4:
-        return 2
-    if w['handup_ratio'] >= 0.10 or w['handup'] >= 2:
-        return 0
-    return 13
-
-
-def _reason(k, a, b, w, rows, stu_rows, stu_ratio, longest_stu):
-    if k == 0:
-        n_q = sum(1 for r in rows if r[3] and r[4] >= 0 and r[0] >= a and r[1] <= b)
-        n_lang = sum(1 for r in rows if r[3] and r[5] >= 0 and r[0] >= a and r[1] <= b)
-        s = f'教师连续讲解 {b - a:.0f}s'
-        if n_q:
-            s += f'，提问 {n_q} 次'
-        if n_lang:
-            s += f'，教学用语 {n_lang} 处'
-        s += f'，画面检出约 {w["n"]} 人'
-        if w['handup'] >= 2:
-            s += f'，最多 {w["handup"]} 人举手'
-        return s
-    if k == 1:
-        s = ''
-        if w['hip_shift'] is not None and w['hip_shift'] <= -5:
-            s = f'画面人群起立（髋部上移 {-w["hip_shift"]:.0f}%）'
-        if longest_stu >= 8:
-            s += (f'，学生连续发言 {longest_stu:.0f}s' if s else f'学生连续发言 {longest_stu:.0f}s')
-        return s or '伴随明显起立/走动特征'
-    if k == 3:
-        return (f'教师停顿 {b - a:.0f}s，学生短句交替发言 {len(stu_rows)} 段'
-                f'（占比 {stu_ratio * 100:.0f}%），小组活动特征')
-    if k == 4:
-        return f'练习指令后教师停顿 {b - a:.0f}s，画面约 {w["write"]} 人伏案书写'
-    if k == 2:
-        return f'教师停顿 {b - a:.0f}s，画面约 {w["write"]} 人伏案书写，无学生发言'
-    return f'长时间未检出主要说话人（{b - a:.0f}s），需回放确认'
-
-
-def _smooth_acts(acts, dur):
-    """活动段平滑 + 全片覆盖：短段并入邻居，空洞补“其他待核”，首尾对齐 [0, dur]。"""
-    if not acts:
-        return [[0.0, round(dur, 2), 13, '未检出活动段，需回放确认']]
-    # 短段（<8s）并入更长的邻居（同标签优先）
-    changed = True
-    while changed and len(acts) > 1:
-        changed = False
-        for i, (a, b, k, r) in enumerate(acts):
-            if b - a >= 8:
-                continue
-            left = acts[i - 1] if i > 0 else None
-            right = acts[i + 1] if i < len(acts) - 1 else None
-            if left and left[2] == k:
-                left[1] = b
-                del acts[i]
-            elif right and right[2] == k:
-                right[0] = a
-                del acts[i]
-            elif left and (not right or (left[1] - left[0]) >= (right[1] - right[0])):
-                left[1] = b
-                del acts[i]
-            elif right:
-                right[0] = a
-                del acts[i]
-            else:
-                break
-            changed = True
-            break
-    # 全片覆盖：首尾对齐 + 空洞填 13
-    out = []
-    if acts[0][0] > 0.5:
-        out.append([0.0, round(acts[0][0], 2), 13,
-                    f'片头未检出主要活动（{acts[0][0]:.0f}s），需回放确认'])
-    for i, act in enumerate(acts):
-        if out and act[0] - out[-1][1] > 2:
-            out.append([round(out[-1][1], 2), round(act[0], 2), 13,
-                        f'该时段未检出主要活动（{act[0] - out[-1][1]:.0f}s），需回放确认'])
-        elif out and act[0] > out[-1][1]:
-            out[-1][1] = act[0]  # 小空洞并入前段
-        out.append(list(act))
-    if out[-1][1] < dur - 0.5:
-        out.append([round(out[-1][1], 2), round(dur, 2), 13,
-                    f'片尾未检出主要活动（{dur - out[-1][1]:.0f}s），需回放确认'])
-    else:
-        out[-1][1] = round(dur, 2)
-    return out
-
-
 def build_acts(rows, windows, dur, meta=None):
-    """教师语音段（授课）+ 静默间隙（画面分派）→ acts（平滑+全覆盖）。"""
-    lang = (meta or {}).get('lang') or detect_lang([[0, 0, r[2]] for r in rows])
-    W = WORDS[lang]
-    dual = (meta or {}).get('dual') or {}
-    speak = np.zeros(int(dur) + 2, dtype=bool)
-    for a, b, t, is_t, q, l in rows:
-        if is_t:
-            speak[int(a):int(b) + 1] = True
-    n = len(speak)
+    """活动段判定（v4 转写驱动状态机，见 pipeline/activity.py）。
 
-    # 教师文本时间线（供间隙前后文判定）
-    teacher_timeline = []  # (start, end, text)
-    for ri, r in enumerate(rows):
-        if r[3]:
-            t2 = dual.get(str(ri), dual.get(ri, ''))
-            teacher_timeline.append((r[0], r[1], r[2] + ' ' + (t2 or '')))
-
-    raw = []
-    t = 0.0
-    while t < dur:
-        i = int(t)
-        if i < n and speak[i]:
-            a = t
-            b = t
-            gap = 0
-            j = i
-            while j < min(n, int(dur) + 1):
-                if speak[j]:
-                    b = j + 1
-                    gap = 0
-                else:
-                    gap += 1
-                    if gap > 4:
-                        break
-                j += 1
-            seg_end = min(b, dur)
-            if seg_end - a >= 3:
-                raw.append([a, seg_end, 0])
-            t = seg_end
-        else:
-            a = t
-            j = i
-            while j < min(n, int(dur)) and not speak[j]:
-                j += 1
-            seg_end = min(j, dur)
-            if seg_end <= a:
-                seg_end = min(a + 1, dur)
-            if seg_end - a >= 5:
-                raw.append([a, seg_end, None])
-            t = seg_end
-
-    # 相邻同标签合并（间隔 <3s），过滤 <4s 碎段
-    merged = []
-    for a, b, k in raw:
-        if merged and merged[-1][2] == k and a - merged[-1][1] < 3:
-            merged[-1][1] = b
-        else:
-            merged.append([a, b, k])
-    merged = [m for m in merged if m[1] - m[0] >= 4]
-
-    acts = []
-    for a, b, k in merged:
-        w = _win_stat(windows, a, b)
-        stu_rows = [r for r in rows if not r[3] and r[0] < b and r[1] > a]
-        stu_speech = sum(min(r[1], b) - max(r[0], a) for r in stu_rows)
-        stu_ratio = stu_speech / max(b - a, 1e-6)
-        # 连续学生发言块（间隔<2s 合并）：上台呈现常被 VAD 切成多段，
-        # 用单段最长会漏判“上台分享”
-        longest_stu = 0.0
-        blk_a = blk_b = None
-        for r in sorted(stu_rows, key=lambda r: r[0]):
-            ra, rb = max(r[0], a), min(r[1], b)
-            if blk_b is not None and ra - blk_b < 2:
-                blk_b = max(blk_b, rb)
-            else:
-                if blk_b is not None:
-                    longest_stu = max(longest_stu, blk_b - blk_a)
-                blk_a, blk_b = ra, rb
-        if blk_b is not None:
-            longest_stu = max(longest_stu, blk_b - blk_a)
-        single_longest = max((min(r[1], b) - max(r[0], a) for r in stu_rows), default=0.0)
-        if k is None:
-            prev_list = [(ta, tb, txt) for (ta, tb, txt) in teacher_timeline if tb <= a]
-            prev_text = ''.join(txt for (ta, tb, txt) in prev_list)[-320:]
-            recent_text = prev_list[-1][2] if prev_list else ''
-            next_text = ''.join(txt for (ta, tb, txt) in teacher_timeline if ta >= b)[:320]
-            k = _assign_gap(w, stu_ratio, longest_stu, prev_text, b - a, stu_rows,
-                            W, lang, next_text, single_longest, recent_text)
-        reason = _reason(k, a, b, w, rows, stu_rows, stu_ratio, longest_stu)
-        acts.append([round(a, 2), round(b, 2), k, reason])
-    return _smooth_acts(acts, dur)
+    保留此入口兼容 run_all 与旧调用；指令事件、置信度写入 meta。
+    """
+    from pipeline import activity
+    meta = meta if meta is not None else {}
+    if not meta.get('lang'):
+        meta['lang'] = detect_lang([[0, 0, r[2]] for r in rows])
+    return activity.build_acts(rows, windows, dur, meta)
 
 
 def build_payload(name, dur, rows, acts, video_id, src, meta=None):
@@ -530,5 +313,8 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
             'voiceprint_trusted': meta.get('voiceprint_trusted', False),
             'vision': meta.get('vision'),
             'recovered': meta.get('recovered', 0),
+            'instruction_events': meta.get('instruction_events', []),
+            'activity_confidence': meta.get('activity_confidence', []),
+            'activity_source': meta.get('activity_source', 'rules'),
         },
     }

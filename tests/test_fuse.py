@@ -71,7 +71,7 @@ def test_tag_rows_teacher():
 
 
 def test_build_acts_coverage():
-    # 构造：教师讲解 0-60s，间隙 60-90s（伏案+练习指令→随堂测试），教师 90-120s
+    # 构造：教师讲解 0-60s，间隙 60-90s（伏案+独立完成练习→自主学习），教师 90-120s
     rows = [
         [0, 30, "同学们好我们今天学习幂函数请大家看黑板", True, -1, 11],
         [30, 60, "那么我们来看这个图象的性质", True, -1, 7],
@@ -95,9 +95,10 @@ def test_build_acts_coverage():
     assert acts[-1][1] == 120.0, acts[-1]
     for i in range(len(acts) - 1):
         assert acts[i][1] == acts[i + 1][0], (i, acts[i], acts[i + 1])
-    # 间隙应判随堂测试(4)
+    # v4: “独立完成练习”是自主学习(2)，不是随堂测试（旧版系统性误判）
     gap = [a for a in acts if a[0] >= 55 and a[0] < 95]
-    assert any(a[2] == 4 for a in gap), acts
+    assert any(a[2] == 2 for a in gap), acts
+    assert not any(a[2] == 4 for a in acts), acts
     print("ok build_acts_coverage", acts)
 
 

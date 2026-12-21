@@ -36,6 +36,7 @@ python server.py
 | `CLASSROOM_ENHANCE` | 0 | 设为 1 开启音频高通与降噪，可能损伤人声，需对比验证 |
 | `CLASSROOM_CACHE_VERSION` | 4 | 手动变更以强制刷新中间缓存 |
 | `CLASSROOM_CAMPP_MODEL` | `models/3dspeaker_speech_campplus_sv_zh_en_16k_common.onnx` | CAM++ 声纹模型路径 |
+| `CLASSROOM_LLM_BASE_URL` / `CLASSROOM_LLM_MODEL` / `CLASSROOM_LLM_API_KEY` | 未设置（关闭） | 可选：OpenAI 兼容语义模型抽取活动指令事件，如本地 Ollama `http://localhost:11434/v1`。设置后转写文本会发送到该接口，云端 API 需先确认授权与合规；失败自动回退规则 |
 
 缓存按视频内容和配置校验；替换同路径模型文件后，请更改缓存版本。重名上传会保存为新文件。旧报告可保留。
 
@@ -58,6 +59,12 @@ python server.py
 
 合成英语课端到端验证：`python make_en_test.py` 生成师生双声线测试片（需联网调 edge-tts），`python run_all.py data/media/en_test.mp4` 跑通后核对师生标注与活动段。真实英语课仍建议人工复核转写与活动边界。
 
+## 活动识别（v4 转写驱动）
+
+活动段（教师授课/上台分享/自主学习/小组讨论/随堂测试）由 `pipeline/activity.py` 判定：先从教师转写抽取指令事件（活动类型、预计时长、结束指令，带否定/将来时/回顾语境防护），再以 5 秒窗口融合教师/学生语音、学生碎语密度、伏案比例、讲台区人数与站立人数做证据打分，最后用带转移惩罚的状态机解码。活动状态持续到结束指令或新指令，教师巡视指导、提醒时间等插话不会切碎活动段；“独立完成练习”判自主学习而非随堂测试，“请看黑板”不判上台分享。报告 payload 的 `meta.instruction_events` 与 `meta.activity_confidence` 记录指令证据与每段置信度，低置信段在原因中标注需复核。
+
+可选配置语义模型（见参数表 `CLASSROOM_LLM_*`）用大模型语义抽取指令事件替代规则抽取，适合指令说法多变的课堂；默认关闭，纯本地规则运行。
+
 ## 局限与改进建议
 
 - 师生判定以 CAM++ 声纹聚类为主（发言最长簇=教师），辅以时间平滑与文本兜底；声纹可信时关闭激进的文本回捞，避免把学生齐读误标教师。低置信段标“待核”，不计入师生统计，须人工复核。
@@ -69,6 +76,7 @@ python server.py
 ## 基础测试
 
 ```bash
+python tests/test_activity.py
 python tests/test_fuse.py
 python tests/test_speaker_vad.py
 python tests/test_asr.py

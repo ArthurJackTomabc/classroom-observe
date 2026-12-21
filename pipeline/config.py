@@ -12,6 +12,7 @@
   CLASSROOM_ENHANCE         1=抽轨时开轻量降噪+高通（默认 0）
   CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 4）
   CLASSROOM_TEACHER_ZONE    讲台/教师区 y 边界（画面高度比例，默认自动估计）
+  CLASSROOM_LLM_BASE_URL/MODEL/API_KEY  可选语义模型（OpenAI 兼容）抽取活动指令，默认关闭
 """
 import os
 
