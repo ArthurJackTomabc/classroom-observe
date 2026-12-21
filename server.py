@@ -215,65 +215,167 @@ def _safe_id(v):
     return bool(v) and len(v) <= 64 and all(c in "0123456789abcdef" for c in v)
 
 
+# 文件清理放后台：帧目录有数千张图、原片可达 GB 级，同步删除会让接口
+# 卡数秒到数十秒（分析任务占满 CPU 时更明显），前端行也迟迟不消失。
+# 策略：先把文件改名为 .deleting-*（同盘改名是瞬时的，列表立刻干净，
+# 也避免误删之后同名重新上传的文件），再由后台线程慢慢真删；
+# 改名失败（Windows 下文件被浏览器流式播放锁定）则带 mtime 校验重试，
+# 校验可防止误删锁定解除前同名重传的新文件。
+_PURGE_THREADS = []
+_PURGE_LOCK = threading.Lock()
+
+
+def _purge_async(paths):
+    """paths: 文件/目录路径列表。改名后后台删除，返回纳入清理的数量。"""
+    items = []
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
+        try:
+            st = os.stat(path)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        trash = f"{path}.deleting-{uuid.uuid4().hex[:8]}"
+        try:
+            os.replace(path, trash)
+            items.append((trash, None))
+        except OSError:
+            items.append((path, stamp))  # 被锁定：原地重试，删前校验 mtime
+    if not items:
+        return 0
+
+    def _work():
+        import shutil
+        pending = list(items)
+        for _ in range(30):  # 最长重试约 1 分钟，等浏览器释放文件锁
+            rest = []
+            for path, stamp in pending:
+                try:
+                    if stamp is not None:
+                        st = os.stat(path)
+                        if (st.st_mtime_ns, st.st_size) != stamp:
+                            continue  # 已是同名新文件，不动它
+                    if os.path.isdir(path):
+                        shutil.rmtree(path)
+                    elif os.path.exists(path):
+                        os.remove(path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    rest.append((path, stamp))
+            pending = rest
+            if not pending:
+                break
+            time.sleep(2)
+        if pending:
+            print(f"[purge] 仍有文件删不掉（下次启动清扫）: {[p for p, _ in pending]}")
+
+    th = threading.Thread(target=_work, daemon=True)
+    with _PURGE_LOCK:
+        _PURGE_THREADS[:] = [t for t in _PURGE_THREADS if t.is_alive()]
+        _PURGE_THREADS.append(th)
+    th.start()
+    return len(items)
+
+
+def _wait_purges(timeout=10):
+    """等后台清理完成（测试用）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with _PURGE_LOCK:
+            alive = [t for t in _PURGE_THREADS if t.is_alive()]
+        if not alive:
+            return True
+        for t in alive:
+            t.join(max(0.05, deadline - time.time()))
+    return False
+
+
+def _sweep_leftovers():
+    """启动清扫：上次没删完的 .deleting-* 与中断上传的 _tmp_* 临时文件。"""
+    leftovers = []
+    for d in (MEDIA, REPORTS, os.path.join(REPORTS, "media")):
+        if os.path.isdir(d):
+            leftovers += [os.path.join(d, f) for f in os.listdir(d)
+                          if ".deleting-" in f or f.startswith("_tmp_")]
+    try:
+        import run_all
+        if os.path.isdir(run_all.CACHE):
+            leftovers += [os.path.join(run_all.CACHE, f)
+                          for f in os.listdir(run_all.CACHE)
+                          if ".deleting-" in f]
+    except Exception:
+        pass
+    if leftovers:
+        _purge_async(leftovers)
+
+
 @app.delete("/video/api/jobs/{tid}")
 def delete_job(tid: str):
-    """删除任务记录；运行中不可删；已完成任务默认同时删除其报告与缓存。"""
+    """删除任务记录；运行中不可删；已完成连带报告/缓存，排队/失败连带原片。"""
     t = TASKS.get(tid)
     if t is None:
         return JSONResponse({"detail": "任务不存在"}, status_code=404)
     if t["status"] == "running":
         return JSONResponse({"detail": "任务正在分析，无法删除"}, status_code=409)
+    TASKS.pop(tid, None)
+    _save_tasks()
     report_deleted = False
     if t["status"] == "done" and t.get("report_id"):
         _delete_report_files(t["report_id"], delete_media=True,
                              media_path=t.get("path"))
         report_deleted = True
-    TASKS.pop(tid, None)
-    _save_tasks()
+    elif t.get("path"):
+        # 排队/失败任务此前只删记录，原片留在 data/media 成孤儿
+        _purge_async([t["path"]])
     return {"ok": True, "report_deleted": report_deleted}
 
 
-def _delete_report_files(rid, delete_media=True, media_path=None):
-    """删除报告 json/html、中间缓存，可选删除上传原片。返回删除的文件数。
+def _media_candidates(name, media_path=None):
+    """原片的全部可能位置：任务 path、data/media、data/reports/media，
+    以及带内容指纹后缀（stem_<8位hex>.ext）的同名变体——报告 name 与
+    实际落盘文件名不一致时（关联原片流程）旧版会漏删这两份拷贝。"""
+    import re
+    cands = [media_path] if media_path else []
+    if not name:
+        return cands
+    stem, ext = os.path.splitext(name)
+    base = re.sub(r"_[0-9a-f]{8}$", "", stem)
+    for d in (MEDIA, os.path.join(REPORTS, "media")):
+        cands.append(os.path.join(d, name))
+        if os.path.isdir(d):
+            for f in os.listdir(d):
+                fstem, fext = os.path.splitext(f)
+                if fext.lower() == ext.lower() and re.fullmatch(
+                        re.escape(base) + r"(_[0-9a-f]{8})?", fstem):
+                    cands.append(os.path.join(d, f))
+    return list(dict.fromkeys(cands))
 
-    media_path: 任务记录里的实际上传文件路径（带内容指纹后缀），优先用它删原片。
+
+def _delete_report_files(rid, delete_media=True, media_path=None):
+    """删除报告 json/html、全部中间缓存，可选删除上传原片。
+
+    记录类文件改名后立即从列表消失，大文件后台清理（见 _purge_async）。
+    返回纳入清理的文件数。
     """
-    import shutil
-    n = 0
     p = _report_json(rid)
     name = os.path.basename((p or {}).get("name") or "")
-    for path in (os.path.join(REPORTS, f"{rid}.json"),
-                 os.path.join(REPORTS, f"{rid}.html")):
-        if os.path.exists(path):
-            os.remove(path)
-            n += 1
+    paths = [os.path.join(REPORTS, f"{rid}.json"),
+             os.path.join(REPORTS, f"{rid}.html")]
     try:
         import run_all
         cache = run_all.CACHE
-        for suf in (".wav", ".asr.json", ".asr.json.ver", ".vision.json",
-                    ".vision.json.ver", ".dual.json", ".dual.json.ver",
-                    ".rows.json", "_frames.ver"):
-            path = os.path.join(cache, rid + suf)
-            if os.path.exists(path):
-                os.remove(path)
-                n += 1
-        frames = os.path.join(cache, f"{rid}_frames")
-        if os.path.isdir(frames):
-            shutil.rmtree(frames, ignore_errors=True)
-            n += 1
+        if os.path.isdir(cache):
+            # 按 id 前缀全扫：wav/asr/vision/dual/rows/各 .ver/帧目录，
+            # 以及将来新增的缓存类型，都不会漏
+            paths += [os.path.join(cache, f) for f in os.listdir(cache)
+                      if f.startswith(rid + ".") or f.startswith(rid + "_frames")]
     except Exception:
         pass
     if delete_media:
-        cands = []
-        if media_path:
-            cands.append(media_path)
-        if name:
-            cands += [os.path.join(MEDIA, name), os.path.join(REPORTS, "media", name)]
-        for path in cands:
-            if path and os.path.exists(path):
-                os.remove(path)
-                n += 1
-    return n
+        paths += _media_candidates(name, media_path)
+    return _purge_async(paths)
 
 
 @app.delete("/video/api/reports/{rid}")
@@ -283,14 +385,20 @@ def delete_report(rid: str, delete_media: bool = True):
         return JSONResponse({"detail": "报告标识无效"}, status_code=400)
     if _report_json(rid) is None and not os.path.exists(os.path.join(REPORTS, f"{rid}.html")):
         return JSONResponse({"detail": "报告不存在"}, status_code=404)
-    removed = _delete_report_files(rid, delete_media=delete_media,
-                                   media_path=next((t.get("path") for t in TASKS.values()
-                                                    if t.get("report_id") == rid), None))
-    # 清理指向该报告的任务记录，避免列表残留“查看报告”死链
+    # 先清任务记录再删文件，列表立刻干净
+    media_paths = [t.get("path") for t in TASKS.values()
+                   if t.get("report_id") == rid and t.get("path")]
     for tid in [t["id"] for t in TASKS.values() if t.get("report_id") == rid]:
         TASKS.pop(tid, None)
     _save_tasks()
+    removed = _delete_report_files(rid, delete_media=delete_media,
+                                   media_path=media_paths[0] if media_paths else None)
+    if len(media_paths) > 1:
+        removed += _purge_async(media_paths[1:])
     return {"ok": True, "removed": removed}
+
+
+_sweep_leftovers()
 
 
 # ---------------- 报告接口 ----------------
@@ -303,22 +411,40 @@ def _report_json(rid):
         return json.load(f)
 
 
+_REPORT_CACHE = {}  # path -> (mtime_ns, size, entry)；轮询刷新不再全量解析
+
+
 def _list_reports():
     out = []
     if not os.path.isdir(REPORTS):
         return out
+    seen = set()
     for f in sorted(os.listdir(REPORTS)):
-        if f.endswith(".json"):
-            try:
-                with open(os.path.join(REPORTS, f), encoding="utf-8") as fh:
+        if not f.endswith(".json"):
+            continue
+        path = os.path.join(REPORTS, f)
+        seen.add(path)
+        try:
+            st = os.stat(path)
+            cached = _REPORT_CACHE.get(path)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                entry = dict(cached[2])
+            else:
+                with open(path, encoding="utf-8") as fh:
                     p = json.load(fh)
-                name = p.get("name") or ""
-                has_video = (os.path.exists(os.path.join(REPORTS, "media", name))
-                             or os.path.exists(os.path.join(MEDIA, name)))
-                out.append({"id": p["online_id"], "title": p["title"],
-                            "duration": p.get("dur", 0), "has_video": has_video})
-            except Exception:
-                continue
+                entry = {"id": p["online_id"], "title": p["title"],
+                         "duration": p.get("dur", 0), "_name": p.get("name") or ""}
+                _REPORT_CACHE[path] = (st.st_mtime_ns, st.st_size, entry)
+                entry = dict(entry)
+            name = entry.pop("_name")
+            entry["has_video"] = (os.path.exists(os.path.join(REPORTS, "media", name))
+                                  or os.path.exists(os.path.join(MEDIA, name)))
+            out.append(entry)
+        except Exception:
+            continue
+    for path in list(_REPORT_CACHE):
+        if path not in seen:
+            del _REPORT_CACHE[path]
     return out
 
 

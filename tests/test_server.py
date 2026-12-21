@@ -62,13 +62,19 @@ def test_delete_report_and_job():
                                   'percent': 0, 'error': 'boom', 'report_id': None, 'ts': 0}
             # 运行中任务不可删
             assert client.delete('/video/api/jobs/j2').status_code == 409
-            # 失败任务可删（仅记录）
+            # 失败任务可删：记录与原片一并清理（旧版原片成孤儿留在 data/media）
+            (media / 'e_deadbeef.mp4').write_bytes(b'x')
+            server.TASKS['j3']['path'] = str(media / 'e_deadbeef.mp4')
             assert client.delete('/video/api/jobs/j3').status_code == 200
             assert 'j3' not in server.TASKS
+            assert server._wait_purges(5)
+            assert not (media / 'e_deadbeef.mp4').exists()
             # 已完成任务删除 → 报告/缓存/原片一并清理
             r = client.delete('/video/api/jobs/j1')
             assert r.status_code == 200 and r.json()['report_deleted'] is True
+            # 记录类文件立即消失（改名），大文件后台清理
             assert not (reports / 'abc.json').exists() and not (reports / 'abc.html').exists()
+            assert server._wait_purges(5)
             assert not (cache / 'abc.wav').exists() and not (cache / 'abc_frames').exists()
             assert not (media / 'lesson.mp4').exists()
             assert 'j1' not in server.TASKS
@@ -91,9 +97,27 @@ def test_delete_report_and_job():
                                   'path': str(suffixed)}
             r = client.delete('/video/api/reports/abc')
             assert r.status_code == 200
+            assert server._wait_purges(5)
             assert not suffixed.exists()  # 经任务 path 删除带后缀原片
             assert not (media / 'lesson.mp4').exists()  # 报告 name 原片一并清理
             assert 'j4' not in server.TASKS
+            # 无任务记录时，带指纹后缀的媒体变体与 reports/media 拷贝也不能漏
+            (reports / 'abc.json').write_text(json.dumps(payload), encoding='utf-8')
+            (media / 'lesson_0123abcd.mp4').write_bytes(b'x')
+            (reports / 'media').mkdir(exist_ok=True)
+            (reports / 'media' / 'lesson_0123abcd.mp4').write_bytes(b'x')
+            (cache / 'abc.rows.json').write_text('[]', encoding='utf-8')
+            (cache / 'abc.wav.ver').write_text('1', encoding='utf-8')
+            r = client.delete('/video/api/reports/abc')
+            assert r.status_code == 200
+            assert server._wait_purges(5)
+            assert not (media / 'lesson_0123abcd.mp4').exists()
+            assert not (reports / 'media' / 'lesson_0123abcd.mp4').exists()
+            assert not (cache / 'abc.rows.json').exists()
+            assert not (cache / 'abc.wav.ver').exists()
+            # 无 .deleting-* 残留
+            assert not [f for f in media.iterdir() if '.deleting-' in f.name]
+            assert not [f for f in cache.iterdir() if '.deleting-' in f.name]
             server.TASKS.clear()
 
 
