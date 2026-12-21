@@ -33,40 +33,44 @@ _NAME2ACT.update({'lecture': 0, 'stage': 1, 'presentation': 1, 'self': 2,
 
 WIN = 5.0
 # 无明确时长时指令的默认有效期（秒）：活动状态在此期间保持先验，之后衰减
-_DEFAULT_TTL = {STAGE: 300, SELF: 480, DISCUSS: 420, TEST: 720}
-_TRANSITION = 1.8
+_DEFAULT_TTL = {STAGE: 240, SELF: 360, DISCUSS: 360, TEST: 600}
+_TRANSITION = 1.4
 
 # ---------------- 指令语义模式（强/中两档，带语境防护） ----------------
 # 每条: (正则, 强度)。强模式是明确的活动组织指令，中模式需要画面/语音佐证。
 _ZH_PATTERNS = {
     TEST: [
-        (r'随堂(测试|测验|检测)|小测(验)?|当堂(测试|检测)|闭卷', 1.5),
+        (r'随堂(测试|测验|检测|测式)|小测(验)?|当堂(测试|检测)|闭卷', 1.5),
         (r'(开始|现在)(考试|答题|测试)|考试开始|限时.{0,8}(完成|答题|做完|做)', 1.5),
         (r'不许(交流|讨论|说话|商量)|禁止(交流|讨论|说话)|独立答题', 1.4),
-        (r'发(一下)?(试卷|卷子)|试卷发(下去|给大家)|交卷', 1.3),
+        (r'发(一下)?(试卷|卷子)|把(试卷|卷子)发|(试卷|卷子)发(下去|给大家)', 1.3),
+        (r'限时.{0,6}(分钟|分)', 1.2),
+        (r'(安静地?|不要说话).{0,10}(做|答题|完成)', 1.1),
         (r'(自己|先)(测一下|测试一下|检测一下)|测一下大家|检测一下大家', 1.1),
     ],
     SELF: [
-        (r'自主学习|自学(一下)?|自己先(看|想|思考|读|做|完成|整理)', 1.5),
+        (r'自主学习|自助学习|自学(一下)?|自己先(看|想|思考|读|做|完成|整理)', 1.5),
         (r'先自己(看|想|思考|读|做|完成|整理|消化)|独立(思考|完成|做|阅读)', 1.5),
         (r'自己(看|读|想|思考|整理|消化|完成|做)(一下|一会|几分钟)?', 1.2),
-        (r'看书|阅读(课本|教材|材料)|预习一下|整理消化|消化一下', 1.1),
-        (r'完成(这道|下面的|练习)|做一做|动手做|算一算|练习题', 0.7),
+        (r'(自己|先|请大家|大家)看书|看书(一下|一会|几分钟)|阅读(课本|教材|材料)|预习|整理消化|消化一下', 1.1),
+        (r'默读|朗读|读一读|读课文|拿出练习本|在练习本上(写|做)|动笔(写|做)|写一写', 1.1),
+        (r'(大家|自己|独立).{0,6}完成|完成(下面的|这几道)练习|做一做|动手做|算一算|先做第|做第.{0,4}题|练习题', 0.8),
         (r'自己(改正|订正|检查|改一下)|给大家.{0,6}分钟.{0,8}(整理|消化|思考|看|做)', 1.3),
         (r'给(大家|你们|你).{0,4}时间(做|思考|完成|看)', 1.0),
     ],
     DISCUSS: [
-        (r'小组(讨论|探讨|交流|合作)|分组讨论|四人小组|小组内', 1.5),
-        (r'同桌(之间)?(交流|讨论|说|商量)|前后桌(交流|讨论|商量)', 1.5),
+        (r'小组(讨论|探讨|交流|合作|讨伦)|分组(讨论|合作|完成)|四人小组|四个人一组|几个人一组|小组内', 1.5),
+        (r'同桌(之间)?(交流|交留|讨论|说|商量)|前后桌(交流|讨论|商量)|前后左右(交流|讨论)', 1.5),
         (r'(互相|相互)(说一说|交流|讨论|商量)|讨论一下|交流一下|商量一下', 1.3),
         (r'(现在|可以|开始)讨论|讨论吧', 1.3),
-        (r'两个人(说|交流|讨论)|和同桌|跟同桌', 1.1),
+        (r'两个人(说|交流|讨论)|和(你的)?同桌|跟(你的)?同桌|旁边(的)?同学(交流|讨论|说)', 1.1),
     ],
     STAGE: [
         (r'上台(讲|分享|展示|来)?|到(前面|讲台).{0,6}(讲|分享|展示|写)', 1.5),
         (r'上来(讲|写|分享|展示|做|完成)|上黑板|到黑板上|板演', 1.5),
-        (r'给大家(讲一讲|讲讲|分享|展示)|当(小)?老师.{0,4}讲', 1.4),
-        (r'请.{0,10}(讲一讲|分享一下|展示一下|汇报一下)', 1.1),
+        (r'给大家(讲一讲|讲讲|分享|展示|说说)|当(小)?老师.{0,4}讲', 1.4),
+        (r'谁来(展示|分享|讲一讲|讲讲)|哪位同学(愿意|来)(展示|分享|讲)|到前面来|请到前面', 1.3),
+        (r'请.{0,10}(讲一讲|分享一下|展示一下|汇报一下)', 0.9),
         (r'小组代表.{0,6}(讲|汇报|分享)|代表.{0,4}汇报', 1.1),
     ],
 }
@@ -94,15 +98,21 @@ _EN_PATTERNS = {
 }
 _PATTERNS = {'zh': _ZH_PATTERNS, 'en': _EN_PATTERNS}
 
-_ZH_END = r'时间到|停笔|交卷|讨论结束|先停(一下)?|停下来|看这里|眼睛看|请坐|回(到)?座位|差不多了|做完了吗|讨论完了吗|有答案了吗'
+_ZH_END = (r'时间到|停笔|交卷|收上来|讨论结束|先停(一下)?|停下来|看这里|眼睛看|抬头看|'
+           r'看黑板|看大屏幕|听老师讲|差不多了|我们一起来(看|分析|总结)|好我们来看|'
+           r'谁来说说|哪个小组(代表)?(来|说)')
+# 只结束特定活动的结束语（请坐只结束上台，不能清掉讨论/测试先验）
+_ZH_END_ACT = {STAGE: r'请坐|回(到)?座位|回到位置上'}
 _EN_END = r"\btime'?s up\b|\bstop (writing|discussing|talking)\b|\bpencils down\b|\beyes (on me|up here)\b|\bback to your seats\b|\bsit down\b"
 _END_PAT = {'zh': _ZH_END, 'en': _EN_END}
 
 # 将来时/假设/讲规则语境：命中且无“现在开始”类即时标记时，不构成活动指令
-_ZH_GUARD = r'下节课|下一次|下次|以后|将来|课后|回家|明天|考试的时候|考试时|如果.{0,12}(考试|测试|讨论)|假如'
+_ZH_GUARD = r'下节课|下一次|下次|以后|将来|课后|回家|明天'
+# 讲规则/假设语境作用于整句（“考试的时候不能讨论，要独立完成”）
+_ZH_RULE_GUARD = r'考试的时候|考试时|如果.{0,12}(考试|测试|讨论)|假如'
 _EN_GUARD = r'\bnext (class|lesson|time)\b|\bhomework\b|\bif you\b.{0,24}\b(exam|test)\b|\bwhen you take\b'
 _GUARD_PAT = {'zh': _ZH_GUARD, 'en': _EN_GUARD}
-_ZH_NOW = r'现在|开始|先|给大家|给你们|限时|分钟|一下'
+_ZH_NOW = r'现在|马上|立刻|立即|接下来'
 _EN_NOW = r'\bnow\b|\bstart\b|\bfirst\b|\bminutes?\b'
 _NOW_PAT = {'zh': _ZH_NOW, 'en': _EN_NOW}
 
@@ -127,17 +137,20 @@ def _parse_duration(text, lang):
     if m:
         v = float(m.group(1))
         return v if m.group(2) == '秒' else v * 60
-    m = re.search(r'([一二两三四五六七八九十]+)\s*(分钟|分|秒)', text)
+    m = re.search(r'([一二两三四五六七八九十百]+)\s*(分钟|分|秒)', text)
     if m:
         s = m.group(1)
-        if s == '十':
-            v = 10
-        elif len(s) == 2 and s[0] == '十':
-            v = 10 + _CN_NUM.get(s[1], 0)
-        elif len(s) == 2 and s[1] == '十':
-            v = _CN_NUM.get(s[0], 1) * 10
-        else:
-            v = _CN_NUM.get(s[-1], 0)
+        v, unit = 0, 1
+        for ch in reversed(s):
+            if ch == '十':
+                unit = 10
+                if len(s) == 1:
+                    v = 10
+            elif ch == '百':
+                unit = 100
+            else:
+                v += _CN_NUM.get(ch, 0) * unit
+                unit = 1
         return float(v if m.group(2) == '秒' else v * 60) or None
     if '几分钟' in text:
         return 180.0
@@ -196,16 +209,10 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
     for u in _teacher_utterances(rows, dual):
         text = u['text']
         probe = (text + ' ' + u['dual']).lower() if lang == 'en' else text + u['dual']
-        end_m = re.search(_END_PAT[lang], probe, re.I)
-        if end_m:
-            events.append({'start': u['start'], 'end': u['end'], 'act': None,
-                           'kind': 'end', 'strength': 1.0, 'expected': None,
-                           'text': _clause(text, end_m.start()),
-                           'queued_from': None})
-        # 语境防护：将来时/假设/讲规则，且无即时标记 → 不是正在组织的活动
-        if (re.search(_GUARD_PAT[lang], probe, re.I)
-                and not re.search(_NOW_PAT[lang], probe, re.I)):
-            continue
+
+        def evidence(pos):
+            return _clause(text, pos) if pos < len(text) else _clause(u['dual'], pos - len(text))
+
         hits = []  # (act, strength, pos)
         for act, plist in pats.items():
             best = None
@@ -215,15 +222,73 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
                     best = (act, strength, m.start())
             if best:
                 hits.append(best)
+        # 语境防护按命中位置局部判定：长独白里别处的“课后/明天”不能误杀
+        # 本句的真指令（“作业课后交，下面小组讨论三分钟”），将来时标记
+        # 必须紧贴活动词才算数（“下节课我们小组讨论”）。
+        kept = []
+        for act, strength, pos in hits:
+            near = probe[max(0, pos - 14):pos + 24]
+            if lang == 'zh':
+                # 将来时标记须紧贴活动词（结尾距命中 ≤4 字）才算修饰它：
+                # “下节课我们小组讨论”算，“作业明天交，下面小组讨论”不算
+                lo = max(0, pos - 16)
+                guarded = any(m.end() + lo >= pos - 4 for m in
+                              re.finditer(_GUARD_PAT[lang], probe[lo:pos + 8]))
+                guarded = guarded or bool(
+                    re.search(_ZH_RULE_GUARD, probe[max(0, pos - 20):pos + 8]))
+            else:
+                guarded = bool(re.search(_GUARD_PAT[lang], near, re.I))
+            if guarded and not re.search(_NOW_PAT[lang], near, re.I):
+                continue
+            if lang == 'zh':
+                before = probe[max(0, pos - 20):pos]
+                # 条件式后续活动不是立即指令：“做完的同学可以和同桌讨论”
+                if re.search(r'(做完|写完|完成后|讨论完).{0,16}$', before):
+                    continue
+                if act == DISCUSS:
+                    if re.search(_ZH_NEG_DISCUSS, near):
+                        continue
+                    if re.search(r'(通过|刚才|刚刚|已经).{0,12}(小组)?(讨论|探讨|交流)', near):
+                        continue
+                    # “我们来讨论一下这个问题”是全班问答，不是小组讨论
+                    if (re.search(r'(我们|咱们)(来|一起)(讨论|交流)', near)
+                            and not re.search(r'小组|同桌|分组', near)):
+                        continue
+                    if (re.search(r'讨论一下(这个|这道)', near)
+                            and not re.search(r'小组|同桌|分组', near)):
+                        continue
+                if act == SELF and re.search(_ZH_NEG_SELF, near):
+                    continue
+                if act in (TEST, STAGE) and re.search(
+                        r'(通过|刚才|刚刚|已经).{0,12}(测试|测验|分享|展示)', near):
+                    continue
+                if act == STAGE:
+                    # “我给大家讲讲”是老师自己讲，不是学生上台
+                    if re.search(r'我(来)?给大家(讲|说)', near):
+                        continue
+                    # “请小明分享一下你的想法”多为座位回答，无上台标记不算上台
+                    if (re.search(r'分享(一下)?你的想法', near)
+                            and not re.search(r'上台|前面|黑板|讲台', probe)):
+                        continue
+            kept.append((act, strength, pos))
+        hits = kept
+
+        # 结束事件：通用结束清全部先验，特定结束只清对应活动；
+        # 同句后面紧跟新活动指令时不单独记结束（新指令会覆盖旧状态）
+        end_specs = [(None, _END_PAT[lang])]
         if lang == 'zh':
-            if re.search(_ZH_NEG_DISCUSS, probe):
-                hits = [h for h in hits if h[0] != DISCUSS]
-            if re.search(_ZH_NEG_SELF, probe):
-                hits = [h for h in hits if h[0] != SELF]
-            if re.search(r'(通过|刚才|刚刚|已经).{0,12}(小组)?(讨论|探讨|交流)', probe):
-                hits = [h for h in hits if h[0] != DISCUSS]
-            if re.search(r'(通过|刚才|刚刚|已经).{0,12}(测试|测验|分享|展示)', probe):
-                hits = [h for h in hits if h[0] not in (TEST, STAGE)]
+            end_specs += [(act, pat) for act, pat in _ZH_END_ACT.items()]
+        for end_act, end_pat in end_specs:
+            end_m = re.search(end_pat, probe, re.I)
+            if not end_m:
+                continue
+            if any(pos > end_m.start() for _, _, pos in hits):
+                continue
+            events.append({'start': u['start'], 'end': u['end'], 'act': end_act,
+                           'kind': 'end', 'strength': 1.0, 'expected': None,
+                           'text': evidence(end_m.start()),
+                           'queued_from': None})
+
         if not hits:
             continue
         hits.sort(key=lambda h: h[2])
@@ -231,22 +296,29 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
         seq = bool(re.search(r'先.{0,40}(然后|再|接着|之后)', probe)) or \
             bool(re.search(r'\bfirst\b.{0,60}\bthen\b', probe, re.I))
         if seq and len(hits) >= 2:
-            # 顺序指令：第一项立即生效，后续项排队（至少间隔 60s 或前项预计时长）
+            # 顺序指令：时长归属其所在分句（“先思考三分钟，然后讨论”三分钟是前项的）；
+            # 后续项在前项预计时长（无则 60s）之后才生效，避免先验提前覆盖前项
+            def _seg_duration(i):
+                lo = hits[i][2]
+                hi = hits[i + 1][2] if i + 1 < len(hits) else len(probe)
+                return _parse_duration(probe[lo:hi], lang)
             first = hits[0]
+            first_expected = _seg_duration(0)
             events.append({'start': u['start'], 'end': u['end'], 'act': first[0],
                            'kind': 'start', 'strength': first[1],
-                           'expected': expected if len(hits) == 1 else None,
-                           'text': _clause(text, first[2]), 'queued_from': None})
-            for act, strength, pos in hits[1:]:
+                           'expected': first_expected,
+                           'text': evidence(first[2]), 'queued_from': None})
+            for i, (act, strength, pos) in enumerate(hits[1:], 1):
                 events.append({'start': u['start'], 'end': u['end'], 'act': act,
                                'kind': 'start', 'strength': strength * 0.9,
-                               'expected': expected, 'text': _clause(text, pos),
-                               'queued_from': u['end'] + 60})
+                               'expected': _seg_duration(i),
+                               'text': evidence(pos),
+                               'queued_from': u['end'] + (first_expected or 60)})
         else:
             act, strength, pos = max(hits, key=lambda h: h[1])
             events.append({'start': u['start'], 'end': u['end'], 'act': act,
                            'kind': 'start', 'strength': strength,
-                           'expected': expected, 'text': _clause(text, pos),
+                           'expected': expected, 'text': evidence(pos),
                            'queued_from': None})
     return events
 
@@ -383,32 +455,56 @@ def _window_features(rows, windows, a, b):
 
 
 def _instruction_priors(events, t):
-    """时刻 t 各活动状态的指令先验分。最新指令覆盖旧指令，结束指令清零。"""
-    active = None  # (act, strength, active_from, expiry)
+    """时刻 t 各活动状态的指令先验分。最新指令覆盖旧指令，结束指令清零。
+
+    防劫持：活动进行中老师巡视提及的弱关键词（讨论时说“注意练习题”、
+    测试时说“自己检查一下”）不能顶掉正在进行的强指令状态；只有活动
+    已接近预计时长、或新指令本身够强时才允许切换。
+    """
+    active = None  # (act, strength, active_from, expiry, ttl)
     lecture_boost = 0.0
     def _eff(e):
         return e['start'] if e['kind'] == 'end' else (e['queued_from'] or e['end'])
     for e in sorted(events, key=_eff):
         if e['kind'] == 'end':
             if e['start'] <= t:
-                if active and e['start'] >= active[2] - 1:
+                # 特定结束（如请坐）只清对应活动，不误清讨论/测试
+                if (active and e['start'] >= active[2] - 1
+                        and (e['act'] is None or e['act'] == active[0])):
                     active = None
-                if t - e['start'] < 30:
-                    lecture_boost = max(lecture_boost, 1.2)
+                    if t - e['start'] < 30:
+                        lecture_boost = max(lecture_boost, 1.2)
             continue
         start_at = e['queued_from'] if e['queued_from'] else e['end']
-        if start_at <= t:
-            ttl = e['expected'] or _DEFAULT_TTL.get(e['act'], 420)
-            # 预计时长后保留 50% 缓冲，活动常超时
-            active = (e['act'], e['strength'], start_at, start_at + ttl * 1.5)
+        if start_at > t:
+            continue
+        ttl = e['expected'] or _DEFAULT_TTL.get(e['act'], 360)
+        if active and start_at < active[3] and e['act'] != active[0]:
+            age = start_at - active[2]
+            # 弱提及不劫持：新指令弱于现状态且现活动还没接近预计时长
+            if e['strength'] < 1.0 and active[1] >= 1.0:
+                continue
+            if (e['strength'] < 1.35 and active[1] >= 1.35
+                    and age < active[4] * 0.8):
+                continue
+        if active and e['act'] == active[0] and start_at < active[3]:
+            # 同活动重复指令：刷新时长、保留较强强度
+            active = (e['act'], max(active[1], e['strength']), active[2],
+                      max(active[3], start_at + ttl * 1.35), max(active[4], ttl))
+        else:
+            # 预计时长后保留 35% 缓冲，活动常超时
+            active = (e['act'], e['strength'], start_at,
+                      start_at + ttl * 1.35, ttl)
     priors = {s: 0.0 for s in STATES}
     priors[LECTURE] += lecture_boost
     if active and t < active[3]:
-        act, strength, start_at, expiry = active
-        ttl = expiry - start_at
+        act, strength, start_at, expiry, ttl = active
         age = t - start_at
-        decay = 1.0 if age < ttl * 0.67 else max(0.25, 1.0 - (age / ttl - 0.67))
-        priors[act] += 2.6 * strength * decay
+        if age < ttl * 0.85:
+            decay = 1.0
+        else:
+            decay = max(0.18, 1.0 - 0.82 * (age - ttl * 0.85) / max(expiry - ttl * 0.85, 1.0))
+        priors[act] += 2.1 * strength * decay
     return priors, (active[0] if active and t < active[3] else None)
 
 
@@ -418,10 +514,13 @@ def _emission(f, priors):
     dominant = f['student_ratio'] if f['stu_segs'] <= 2 else f['student_ratio'] * 0.5
     scores = {
         LECTURE: 0.4 + 3.2 * f['teacher_ratio'] + 0.8 * f['handup_ratio']
-                 + 0.5 * alternation - 1.2 * f['student_ratio'],
-        STAGE: -2.6 + 2.8 * dominant - 1.6 * f['teacher_ratio']
+                 + 0.6 * alternation - 1.2 * f['student_ratio'],
+        # 无讲台区/站立证据时额外扣分：齐读、座位长回答不判上台，
+        # 真上台指令的先验足以补偿画面漏检
+        STAGE: -2.4 + 2.8 * dominant - 1.6 * f['teacher_ratio']
                + (1.1 if f['n_teacher_zone'] >= 2 else 0.0)
-               + (0.7 if f['standing'] >= 1 else 0.0),
+               + (0.7 if f['standing'] >= 1 else 0.0)
+               - (1.0 if f['n_teacher_zone'] < 2 and f['standing'] < 1 else 0.0),
         SELF: -0.4 + 2.2 * f['write_ratio'] + 1.0 * f['silence']
               - 1.8 * f['student_ratio'] - 1.2 * f['teacher_ratio'],
         DISCUSS: -0.9 + 1.7 * frag + 1.5 * f['student_ratio']
@@ -554,8 +653,8 @@ def build_acts(rows, windows, dur, meta=None):
     for a, b, s, idxs in merged:
         margins = []
         for i in idxs:
-            ranked = sorted(emissions[i].values(), reverse=True)
-            margins.append(ranked[0] - ranked[1] if len(ranked) > 1 else ranked[0])
+            others = [v for k, v in emissions[i].items() if k != s]
+            margins.append(emissions[i][s] - max(others) if others else emissions[i][s])
         margin = sum(margins) / max(len(margins), 1)
         conf = round(1.0 / (1.0 + pow(2.71828, -margin)), 3)
         confidences.append(conf)

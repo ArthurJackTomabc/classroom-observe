@@ -164,6 +164,130 @@ def test_no_instruction_silent_writing():
     print("ok silent_writing")
 
 
+def _rows(*items):
+    return [[a, b, t, teacher, -1, -1] for a, b, t, teacher in items]
+
+
+def test_lecture_mentions_not_activities():
+    # “我给大家讲讲”+学生座位回答 ≠ 上台；“我们来讨论一下”全班问答 ≠ 小组讨论；
+    # “看书上的例题”授课 ≠ 自主学习；“请小明分享一下你的想法”座位回答 ≠ 上台
+    rows = _rows((0, 10, "这道题我给大家讲讲思路", True),
+                 (10, 40, "先看条件然后代入公式一步一步来", True),
+                 (40, 45, "谁来说说下一步", True),
+                 (45, 75, "我觉得应该先移项然后合并同类项", False),
+                 (75, 120, "对就是这样我们继续往下讲", True))
+    acts = A.build_acts(rows, windows(120), 120, {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 60) == A.LECTURE, acts
+
+    rows = _rows((0, 10, "我们来讨论一下这个问题为什么", True),
+                 (10, 16, "因为温度升高了", False),
+                 (16, 90, "对还有压强的影响我们总结一下", True))
+    acts = A.build_acts(rows, windows(90), 90, {"lang": "zh", "dual": {}})
+    assert not any(a[2] == A.DISCUSS for a in acts), acts
+
+    rows = _rows((0, 10, "打开书看书上的例题第三行", True),
+                 (10, 120, "这个例题用了刚才的方法大家注意看步骤", True))
+    acts = A.build_acts(rows, windows(120, write_ratio=0.3), 120,
+                        {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 60) == A.LECTURE, acts
+
+    rows = _rows((0, 8, "请小明分享一下你的想法", True),
+                 (8, 50, "我觉得应该从条件入手先找等量关系", False),
+                 (50, 90, "说得很好我们继续看下一题", True))
+    acts = A.build_acts(rows, windows(90), 90, {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 30) == A.LECTURE, acts
+    print("ok lecture_mentions")
+
+
+def test_activity_tail_not_swallow_review():
+    # 自主学习后无明确结束语、直接讲评问答：活动先验不能拖尾吞掉讲评
+    rows = _rows((0, 10, "请大家独立完成练习题自己先想一想", True),
+                 (200, 215, "好我们来看这道题谁来说说你的做法", True),
+                 (215, 230, "我先设未知数然后列方程", False),
+                 (230, 260, "对思路很好那第二步呢谁补充", True),
+                 (260, 275, "第二步代入求解", False),
+                 (275, 360, "非常好我们把完整过程写一遍注意格式", True))
+    acts = A.build_acts(rows, windows(360, write_ratio=0.6), 360,
+                        {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 100) == A.SELF, acts
+    assert acts_at(acts, 240) == A.LECTURE, acts
+    assert acts_at(acts, 320) == A.LECTURE, acts
+
+    # 讨论后代表汇报（座位）不应继续判讨论
+    rows = _rows((0, 10, "小组讨论三分钟", True))
+    t = 12
+    for _ in range(20):
+        rows.append([t, t + 3, "我觉得是这样", False, -1, -1]); t += 6
+    rows += _rows((140, 150, "好哪个小组代表来说说", True),
+                  (150, 190, "我们组认为应该先分类讨论然后逐个验证", False),
+                  (190, 260, "说得很好其他组有没有补充我们总结一下", True))
+    acts = A.build_acts(rows, windows(260, write_ratio=0.25), 260,
+                        {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 80) == A.DISCUSS, acts
+    assert acts_at(acts, 170) == A.LECTURE, acts
+    print("ok activity_tail")
+
+
+def test_weak_mention_not_hijack():
+    # 讨论中巡视提到“练习题”、测试中说“自己检查一下”不能顶掉正在进行的活动
+    rows = _rows((0, 10, "下面小组讨论三分钟同桌之间交流一下", True))
+    t = 15
+    for _ in range(10):
+        rows.append([t, t + 3, "我觉得是这样", False, -1, -1]); t += 6
+    rows.append([80, 88, "讨论的时候注意练习题第二问的条件", True, -1, -1])
+    t = 90
+    for _ in range(12):
+        rows.append([t, t + 3, "嗯同意", False, -1, -1]); t += 6
+    rows.append([170, 200, "时间到我们来看结论", True, -1, -1])
+    acts = A.build_acts(rows, windows(200, write_ratio=0.2), 200,
+                        {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 130) == A.DISCUSS, acts
+
+    rows = _rows((0, 10, "现在随堂测试限时十分钟独立答题不许交流", True),
+                 (120, 128, "做完的自己检查一下有没有漏题", True),
+                 (300, 320, "时间到停笔交卷", True))
+    acts = A.build_acts(rows, windows(320, write_ratio=0.7), 320,
+                        {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 200) == A.TEST, acts
+    print("ok weak_mention_not_hijack")
+
+
+def test_real_phrasing_and_asr_typos():
+    # 真实课堂话术与常见 ASR 同音错字
+    cases = [("把卷子发下去限时十分钟", A.TEST, 0.6),
+             ("请大家默读课文第三段", A.SELF, 0.6),
+             ("现在随堂测式限时五分钟", A.TEST, 0.6),
+             ("请大家自助学习这部分内容", A.SELF, 0.6)]
+    for phrase, exp, wr in cases:
+        rows = _rows((0, 8, phrase, True))
+        acts = A.build_acts(rows, windows(150, write_ratio=wr), 150,
+                            {"lang": "zh", "dual": {}})
+        assert acts_at(acts, 70) == exp, (phrase, acts)
+    rows = _rows((0, 8, "下面小组讨伦三分钟", True))
+    t = 10
+    for _ in range(14):
+        rows.append([t, t + 3, "我觉得", False, -1, -1]); t += 6
+    acts = A.build_acts(rows, windows(150, write_ratio=0.15), 150,
+                        {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 70) == A.DISCUSS, acts
+    # 长独白里别处的“课后/明天”不能误杀本句的讨论指令
+    events = A.extract_instruction_events(
+        _rows((0, 28, "今天的作业是课后完成练习册第五页明天交上来下面我们小组讨论三分钟", True)),
+        {}, "zh")
+    assert any(e["kind"] == "start" and e["act"] == A.DISCUSS for e in events), events
+    print("ok real_phrasing")
+
+
+def test_choral_reading_not_stage():
+    # 齐读/跟读学生持续发声但无讲台区证据 ≠ 上台分享
+    rows = _rows((0, 10, "跟我一起读这段话", True),
+                 (10, 70, "春眠不觉晓处处闻啼鸟夜来风雨声", False),
+                 (70, 120, "读得很好注意停顿我们再看注释", True))
+    acts = A.build_acts(rows, windows(120), 120, {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 40) == A.LECTURE, acts
+    print("ok choral_reading")
+
+
 if __name__ == "__main__":
     test_self_vs_test()
     test_discussion_with_teacher_interjection()
@@ -174,4 +298,9 @@ if __name__ == "__main__":
     test_english_discussion_and_test()
     test_llm_event_parser()
     test_no_instruction_silent_writing()
+    test_lecture_mentions_not_activities()
+    test_activity_tail_not_swallow_review()
+    test_weak_mention_not_hijack()
+    test_real_phrasing_and_asr_typos()
+    test_choral_reading_not_stage()
     print("ALL PASS")
