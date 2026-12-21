@@ -55,10 +55,20 @@ def ensure_model():
     print(f"[sense-asr] 首次使用，下载 SenseVoiceSmall 模型（约 163MB）…")
     t0 = time.time()
     try:
-        def _hook(blocks, block_size, total):
-            if total > 0 and blocks % 200 == 0:
-                print(f"[sense-asr] 下载 {min(blocks * block_size, total) / total:.0%}")
-        urllib.request.urlretrieve(MODEL_URL, tmp, reporthook=_hook)
+        # 带停滞超时流式下载：urlretrieve 无超时，网络卡住会让分析任务
+        # 无限挂在转写阶段；这里 30 秒无数据即抛错，调用方回退 Whisper。
+        req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "classroom-observe"})
+        with urllib.request.urlopen(req, timeout=30) as resp, open(tmp, "wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if total > 0 and done % (1024 * 1024 * 8) < len(chunk):
+                    print(f"[sense-asr] 下载 {done / total:.0%}")
         staging = os.path.join(parent, f".sense-extract-{uuid.uuid4().hex[:8]}")
         os.makedirs(staging)
         try:

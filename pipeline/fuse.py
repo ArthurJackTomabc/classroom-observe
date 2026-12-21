@@ -313,6 +313,7 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
             'voiceprint_trusted': meta.get('voiceprint_trusted', False),
             'vision': meta.get('vision'),
             'recovered': meta.get('recovered', 0),
+            'asr_engine': meta.get('asr_engine'),
             'instruction_events': meta.get('instruction_events', []),
             'activity_confidence': meta.get('activity_confidence', []),
             'activity_source': meta.get('activity_source', 'rules'),

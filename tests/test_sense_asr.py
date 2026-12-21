@@ -96,17 +96,29 @@ def test_ensure_model_download_and_offline():
         with tarfile.open(tar_path, 'w:bz2') as tf:
             tf.add(pkg_src, arcname=sense_asr.MODEL_NAME)
 
-        def fake_retrieve(url, dst, reporthook=None):
-            Path(dst).write_bytes(tar_path.read_bytes())
+        import io
+
+        class FakeResp(io.BytesIO):
+            headers = {'Content-Length': str(tar_path.stat().st_size)}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.close()
+
+        def fake_urlopen(req, timeout=None):
+            assert timeout == 30  # 停滞超时，防止下载卡住挂死分析任务
+            return FakeResp(tar_path.read_bytes())
 
         with patch.object(C, 'MODELS', str(root / 'models')), \
              patch.object(C, 'SENSEVOICE_DIR', str(model_dir)), \
              patch.object(C, 'SENSEVOICE_DOWNLOAD', True), \
-             patch('urllib.request.urlretrieve', side_effect=fake_retrieve):
+             patch('urllib.request.urlopen', side_effect=fake_urlopen):
             assert sense_asr.ensure_model() == str(model_dir)
             assert sense_asr.model_ready()
             # 已就绪时不再下载
-            with patch('urllib.request.urlretrieve',
+            with patch('urllib.request.urlopen',
                        side_effect=AssertionError('不应重复下载')):
                 assert sense_asr.ensure_model() == str(model_dir)
         # 离线模式模型缺失 → 明确报错（调用方回退 Whisper）

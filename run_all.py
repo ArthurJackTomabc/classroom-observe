@@ -137,7 +137,16 @@ def run(video_path, attach_media=True, progress=None):
             lang = getattr(segs, "lang", None)
             asr_engine = "whisper"
         _json_dump({"segments": segs, "lang": lang, "engine": asr_engine}, asr_json)
-        _cache_mark(asr_json, asr_key)
+        if C.ZH_ASR == "sensevoice" and asr_engine == "whisper" and lang == "zh":
+            # SenseVoice 本次不可用/探针误判而回退 Whisper：不写缓存标记，
+            # 否则这节中文课会被永久钉在 Whisper 结果上，下次重新分析也不重试。
+            try:
+                os.remove(asr_json + ".ver")
+            except OSError:
+                pass
+            print("[run] 本次为 Whisper 回退结果，未写 ASR 缓存，下次重新分析将重试 SenseVoice")
+        else:
+            _cache_mark(asr_json, asr_key)
     if lang is None:
         lang = fuse.detect_lang(segs)
 
