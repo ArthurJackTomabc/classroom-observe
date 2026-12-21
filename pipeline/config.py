@@ -7,10 +7,11 @@
   CLASSROOM_WHISPER_COMPUTE int8_float16 / float16 / int8（默认 int8_float16）
   CLASSROOM_YOLO_MODEL      yolo11n-pose / yolo11s-pose（默认 yolo11n-pose）
   CLASSROOM_YOLO_IMGSZ      画面推理边长（默认 960，远景课堂建议 1280）
-  CLASSROOM_YOLO_CONF       检测置信度（默认 0.25）
+  CLASSROOM_YOLO_CONF       检测置信度（默认 0.3）
   CLASSROOM_FRAME_FPS       抽帧帧率（默认 1）
   CLASSROOM_ENHANCE         1=抽轨时开轻量降噪+高通（默认 0）
-  CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 3）
+  CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 4）
+  CLASSROOM_TEACHER_ZONE    讲台/教师区 y 边界（画面高度比例，默认自动估计）
 """
 import os
 
@@ -46,12 +47,14 @@ WHISPER_BEAM = _env_int("CLASSROOM_WHISPER_BEAM", 5)
 # ---- 画面 ----
 YOLO_MODEL = _env("CLASSROOM_YOLO_MODEL", "yolo11n-pose")
 YOLO_IMGSZ = _env_int("CLASSROOM_YOLO_IMGSZ", 960)
-YOLO_CONF = _env_float("CLASSROOM_YOLO_CONF", 0.25)
+YOLO_CONF = _env_float("CLASSROOM_YOLO_CONF", 0.3)
 FRAME_FPS = _env_int("CLASSROOM_FRAME_FPS", 1)
+# 讲台区 y 边界（画面高度比例）；<0 表示由 vision 按帧自动估计，0.3 表示上 30% 为讲台区
+TEACHER_ZONE_Y = _env_float("CLASSROOM_TEACHER_ZONE", -1.0)
 
 # ---- 音频增强 / 缓存 ----
 ENHANCE = _env("CLASSROOM_ENHANCE", "0") == "1"
-CACHE_VERSION = _env("CLASSROOM_CACHE_VERSION", "3")
+CACHE_VERSION = _env("CLASSROOM_CACHE_VERSION", "4")
 
 # ---- 说话人 ----
 # CAM++ 声纹模型文件名（放在 models/ 下，见 README 下载命令）；缺失则自动回退 log-mel
@@ -62,17 +65,26 @@ CAMPP_MODEL = _env(
 
 
 def whisper_model_path():
-    """解析 whisper 模型：本地目录优先，否则返回模型名（faster-whisper 自动从 HF 下载）。
+    """解析 whisper 模型：显式路径/模型名 > 本地同名目录 > 本地 turbo-int8 > 本地 small > 默认名。
 
-    兼容老部署：models/faster-whisper-small 存在时直接用它（避免重复下载）。
+    自动挑选时优先转写能力更强的本地 turbo-int8（≤1GB），再退回 small，
+    避免“默认 medium 触发大模型联网下载”。显式指定（环境变量）永远优先。
     """
+    explicit = os.environ.get("CLASSROOM_WHISPER_MODEL") not in (None, "")
+    if explicit:
+        if os.path.isfile(os.path.join(WHISPER_MODEL, "model.bin")):
+            return WHISPER_MODEL
+        local = os.path.join(MODELS, f"faster-whisper-{WHISPER_MODEL}")
+        if os.path.isfile(os.path.join(local, "model.bin")):
+            return local
+        return WHISPER_MODEL
     local = os.path.join(MODELS, f"faster-whisper-{WHISPER_MODEL}")
     if os.path.isfile(os.path.join(local, "model.bin")):
         return local
-    # Only use an existing small model as the default, never override an explicit choice.
-    local_small = os.path.join(MODELS, "faster-whisper-small")
-    if "CLASSROOM_WHISPER_MODEL" not in os.environ and os.path.isfile(os.path.join(local_small, "model.bin")):
-        return local_small
+    for cand in ("faster-whisper-turbo-int8", "faster-whisper-small"):
+        p = os.path.join(MODELS, cand)
+        if os.path.isfile(os.path.join(p, "model.bin")):
+            return p
     return WHISPER_MODEL
 
 

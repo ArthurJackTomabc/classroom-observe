@@ -46,6 +46,20 @@ def test_tag_question():
     print("ok tag_question")
 
 
+def test_en_question_words():
+    W = fuse.EN
+    # 丢问号时按疑问词判定（v3 前英文 GEN_Q 只有 '?'）
+    assert fuse._tag_question("Why does the parabola open upward", "", W, "en") == 6
+    assert fuse._tag_question("Can anyone explain the reason", "", W, "en") == 6
+    assert fuse._tag_question("What is the value of a", "", W, "en") == 5
+    assert fuse._tag_question("Do you understand", "", W, "en") == 5
+    assert fuse._tag_question("The coefficient a is positive.", "", W, "en") == -1
+    # 词边界：'who' 不命中 'whole'，'how' 不命中 'show'
+    assert fuse._tag_question("The whole class works.", "", W, "en") == -1
+    assert fuse._tag_question("Please show your work.", "", W, "en") == -1
+    print("ok en_question_words")
+
+
 def test_tag_rows_teacher():
     segs = [[0, 5, "同学们好我们今天学习幂函数"], [5, 8, "老师我会了"], [8, 12, "为什么呢请大家想一想"]]
     clusters = [0, 1, 0]  # 教师=0
@@ -87,6 +101,70 @@ def test_build_acts_coverage():
     print("ok build_acts_coverage", acts)
 
 
+def test_student_block_stage_share():
+    # 学生上台呈现被 VAD 切成 3 段（各 4s，间隔 1s），前有上台指令：
+    # 连续发言块 14s ≥10s → 应判“上台分享”(1)，而非按单段 4s 漏判
+    rows = [
+        [0, 10, "Who can come to the front and write on the blackboard", True, 5, -1],
+        [12, 16, "The standard form is y equals a x squared", False, -1, -1],
+        [17, 21, "To convert it we complete the square", False, -1, -1],
+        [22, 26, "First we factor out the coefficient", False, -1, -1],
+        [30, 40, "Well done everyone", True, -1, 9],
+    ]
+    windows = [{"t0": float(t), "n": 30, "handup": 0, "write": 0,
+                "handup_ratio": 0.0, "write_ratio": 0.0,
+                "hip_med": 300.0, "hip_shift": 0.0, "cut": 1.0}
+               for t in range(0, 40, 2)]
+    acts = fuse.build_acts(rows, windows, 40, meta={"lang": "en", "dual": {}})
+    gap = [x for x in acts if 10 <= x[0] < 30]
+    assert any(x[2] == 1 for x in gap), acts
+    print("ok student_block_stage_share")
+
+
+def test_en_hyphen_boundary():
+    # 'present' 不应前缀命中 'present-positive'（连字符复合词）
+    assert fuse._hit("the coefficient is present-positive", fuse.EN["STAGE"], "en") is False
+    assert fuse._hit("please present your answer", fuse.EN["STAGE"], "en") is True
+    print("ok en_hyphen_boundary")
+
+
+def test_discuss_beats_stage():
+    # 讨论指令 + 4 段学生碎语（连续块 16s 但单段 ≤4s）→ 小组讨论(3)，不被上台分享抢判
+    rows = [
+        [0, 10, "Now work in pairs and discuss with your partner", True, -1, 7],
+        [12, 16, "I think the vertex is at the origin", False, -1, -1],
+        [17, 21, "Yes and the axis is the y axis", False, -1, -1],
+        [22, 26, "What about the range", False, -1, -1],
+        [27, 31, "The range is all non negative numbers", False, -1, -1],
+        [35, 45, "Let us review together", True, -1, 7],
+    ]
+    windows = [{"t0": float(t), "n": 30, "handup": 0, "write": 0,
+                "handup_ratio": 0.0, "write_ratio": 0.0,
+                "hip_med": 300.0, "hip_shift": 0.0, "cut": 1.0}
+               for t in range(0, 46, 2)]
+    acts = fuse.build_acts(rows, windows, 46, meta={"lang": "en", "dual": {}})
+    gap = [x for x in acts if 10 <= x[0] < 35]
+    assert any(x[2] == 3 for x in gap), acts
+    print("ok discuss_beats_stage")
+
+
+def test_cluster_rescue_split_teacher():
+    # 声纹把教师拆成两簇：簇1（问候）=教师，簇2（讲解）被误归学生；
+    # 簇2 大比例含讲解特征 → 整簇回捞为教师
+    segs = [
+        [0, 3, "同学们好请坐"], [3, 6, "上课"],
+        [8, 15, "那么我们来看函数的单调性"], [15, 22, "也就是说图象上升"],
+        [22, 29, "所以定义域是全体实数"], [29, 36, "我们总结一下性质"],
+        [40, 43, "老师我会了"],
+    ]
+    clusters = [0, 0, 1, 1, 1, 1, 2]
+    rows, meta = fuse.tag_rows(segs, clusters, dual=None, lang='zh',
+                               speaker_info={'backend': 'campp', 'teacher_ratio': 0.3})
+    assert all(r[3] for r in rows[:6]), rows
+    assert rows[6][3] is False  # 学生单独成簇，不被回捞波及
+    print("ok cluster_rescue_split_teacher")
+
+
 def test_payload_compat():
     p = fuse.build_payload("a.mp4", 100, [], [], "vid", "media/a.mp4",
                            {"lang": "zh", "agree": 0.8})
@@ -102,7 +180,12 @@ if __name__ == "__main__":
     test_en_word_boundary()
     test_tag_language_scoring()
     test_tag_question()
+    test_en_question_words()
     test_tag_rows_teacher()
     test_build_acts_coverage()
+    test_student_block_stage_share()
+    test_en_hyphen_boundary()
+    test_discuss_beats_stage()
+    test_cluster_rescue_split_teacher()
     test_payload_compat()
     print("ALL PASS")

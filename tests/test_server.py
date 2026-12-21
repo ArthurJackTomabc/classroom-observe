@@ -33,6 +33,71 @@ def test_report_save_and_range():
             r = client.get('/video/media/lesson.mp4', headers={'Range': 'bytes=2-5'})
             assert r.status_code == 206 and r.content == b'2345', (r.status_code, r.content)
 
+def test_delete_report_and_job():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        reports, media, cache = root / 'reports', root / 'media', root / 'cache'
+        reports.mkdir(); media.mkdir(); cache.mkdir()
+        (media / 'lesson.mp4').write_bytes(b'0123456789')
+        payload = {'online_id': 'abc', 'online_version': 0, 'name': 'lesson.mp4',
+                   'src': 'media/lesson.mp4', 'dur': 10, 'rows': [], 'acts': [],
+                   'labels': [], 'notes': [], 'title': 't'}
+        (reports / 'abc.json').write_text(json.dumps(payload), encoding='utf-8')
+        (reports / 'abc.html').write_text('<html></html>', encoding='utf-8')
+        (cache / 'abc.wav').write_bytes(b'x')
+        (cache / 'abc.asr.json').write_text('[]', encoding='utf-8')
+        (cache / 'abc_frames').mkdir()
+        (cache / 'abc_frames' / 'f000001.jpg').write_bytes(b'x')
+        import run_all
+        with patch.object(server, 'REPORTS', str(reports)), patch.object(server, 'MEDIA', str(media)), \
+             patch.object(run_all, 'CACHE', str(cache)):
+            client = TestClient(server.app)
+            server.TASKS.clear()
+            server.TASKS['j1'] = {'id': 'j1', 'filename': 'lesson.mp4', 'status': 'done',
+                                  'percent': 100, 'error': '', 'report_id': 'abc', 'ts': 0,
+                                  'path': str(media / 'lesson.mp4')}
+            server.TASKS['j2'] = {'id': 'j2', 'filename': 'x.mp4', 'status': 'running',
+                                  'percent': 10, 'error': '', 'report_id': None, 'ts': 0}
+            server.TASKS['j3'] = {'id': 'j3', 'filename': 'e.mp4', 'status': 'error',
+                                  'percent': 0, 'error': 'boom', 'report_id': None, 'ts': 0}
+            # 运行中任务不可删
+            assert client.delete('/video/api/jobs/j2').status_code == 409
+            # 失败任务可删（仅记录）
+            assert client.delete('/video/api/jobs/j3').status_code == 200
+            assert 'j3' not in server.TASKS
+            # 已完成任务删除 → 报告/缓存/原片一并清理
+            r = client.delete('/video/api/jobs/j1')
+            assert r.status_code == 200 and r.json()['report_deleted'] is True
+            assert not (reports / 'abc.json').exists() and not (reports / 'abc.html').exists()
+            assert not (cache / 'abc.wav').exists() and not (cache / 'abc_frames').exists()
+            assert not (media / 'lesson.mp4').exists()
+            assert 'j1' not in server.TASKS
+            # 报告删除接口：不存在→404；非法 id→400
+            assert client.delete('/video/api/reports/abc').status_code == 404
+            assert client.delete('/video/api/reports/..%2F..%2Fetc').status_code in (400, 404)
+            # 重建报告后走报告删除接口（保留原片选项）
+            (reports / 'abc.json').write_text(json.dumps(payload), encoding='utf-8')
+            (media / 'lesson.mp4').write_bytes(b'0123456789')
+            r = client.delete('/video/api/reports/abc?delete_media=false')
+            assert r.status_code == 200 and r.json()['ok'] is True
+            assert not (reports / 'abc.json').exists()
+            assert (media / 'lesson.mp4').exists()  # delete_media=false 保留原片
+            # 上传文件名带指纹后缀（与报告 name 不同）→ 经任务 path 仍能删原片
+            (reports / 'abc.json').write_text(json.dumps(payload), encoding='utf-8')
+            suffixed = media / 'lesson_deadbeef.mp4'
+            suffixed.write_bytes(b'0123456789')
+            server.TASKS['j4'] = {'id': 'j4', 'filename': 'lesson_deadbeef.mp4', 'status': 'done',
+                                  'percent': 100, 'error': '', 'report_id': 'abc', 'ts': 0,
+                                  'path': str(suffixed)}
+            r = client.delete('/video/api/reports/abc')
+            assert r.status_code == 200
+            assert not suffixed.exists()  # 经任务 path 删除带后缀原片
+            assert not (media / 'lesson.mp4').exists()  # 报告 name 原片一并清理
+            assert 'j4' not in server.TASKS
+            server.TASKS.clear()
+
+
 if __name__ == '__main__':
     test_report_save_and_range()
+    test_delete_report_and_job()
     print('ALL PASS')

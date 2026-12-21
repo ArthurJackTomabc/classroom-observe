@@ -75,10 +75,34 @@ def test_speaker_teacher_remap():
         os.remove(path)
 
 
+def test_short_seg_sparse_valid_no_crash():
+    # valid 稀疏（含 <0.5s 被跳过的碎片）+ 超短段邻段规则：
+    # labels 与 valid 位置对齐，不能拿原始段索引去索引 labels（曾 IndexError）
+    parts, segs, t = [], [], 0.0
+    for dur in (3, 3, 3, 3):
+        parts.append(_tone(150, dur)); segs.append([t, t + dur, "teacher"]); t += dur
+    parts.append(_tone(400, 0.3)); segs.append([t, t + 0.3, "tiny"]); t += 0.3  # 被嵌入阈值跳过
+    parts.append(_tone(400, 2)); segs.append([t, t + 2, "student"]); t += 2
+    parts.append(_tone(150, 0.8)); segs.append([t, t + 0.8, "short"]); t += 0.8  # 超短有效段
+    parts.append(_tone(400, 2)); segs.append([t, t + 2, "student2"]); t += 2
+    y = np.concatenate(parts)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        path = f.name
+    _write_wav(path, y)
+    try:
+        clusters, teacher, info = speaker.assign_speakers_ex(path, segs)
+        assert len(clusters) == len(segs)
+        assert clusters[:4] == [0, 0, 0, 0], clusters
+        print("ok short_seg_sparse_valid_no_crash", clusters)
+    finally:
+        os.remove(path)
+
+
 if __name__ == "__main__":
     test_vad_regions()
     test_uncovered_speech()
     test_speaker_teacher_remap()
+    test_short_seg_sparse_valid_no_crash()
     print("ALL PASS")
 
 

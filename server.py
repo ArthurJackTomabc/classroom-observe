@@ -7,9 +7,11 @@
   POST /video/api/uploads?filename=  上传视频（octet-stream 流），返回 {id}
   GET  /video/api/jobs               任务状态（filename/status/percent/report_id）
   POST /video/api/jobs/{id}/retry    失败重试
+  DELETE /video/api/jobs/{id}        删除任务（运行中不可删；已完成连带报告/缓存）
   GET  /video/api/reports            报告列表（title/duration/has_video）
   GET  /video/api/reports/{id}       报告 payload
   PUT  /video/api/reports/{id}       保存修订
+  DELETE /video/api/reports/{id}     删除报告+缓存（?delete_media=false 保留原片）
   GET  /video/report/{id}            报告页（媒体走 /video/media/）
   GET  /video/media/{name}           视频流（Range，FileResponse 流式）
   GET  /video/api/health             健康检查
@@ -204,6 +206,91 @@ def retry_job(tid: str):
 @app.get("/video/api/health")
 def api_health():
     return {"ok": True, "tasks": len(TASKS), "reports": len(_list_reports())}
+
+
+# ---------------- 删除接口 ----------------
+
+def _safe_id(v):
+    """id 只允许 hex（uuid/md5 产物），防止路径穿越。"""
+    return bool(v) and len(v) <= 64 and all(c in "0123456789abcdef" for c in v)
+
+
+@app.delete("/video/api/jobs/{tid}")
+def delete_job(tid: str):
+    """删除任务记录；运行中不可删；已完成任务默认同时删除其报告与缓存。"""
+    t = TASKS.get(tid)
+    if t is None:
+        return JSONResponse({"detail": "任务不存在"}, status_code=404)
+    if t["status"] == "running":
+        return JSONResponse({"detail": "任务正在分析，无法删除"}, status_code=409)
+    report_deleted = False
+    if t["status"] == "done" and t.get("report_id"):
+        _delete_report_files(t["report_id"], delete_media=True,
+                             media_path=t.get("path"))
+        report_deleted = True
+    TASKS.pop(tid, None)
+    _save_tasks()
+    return {"ok": True, "report_deleted": report_deleted}
+
+
+def _delete_report_files(rid, delete_media=True, media_path=None):
+    """删除报告 json/html、中间缓存，可选删除上传原片。返回删除的文件数。
+
+    media_path: 任务记录里的实际上传文件路径（带内容指纹后缀），优先用它删原片。
+    """
+    import shutil
+    n = 0
+    p = _report_json(rid)
+    name = os.path.basename((p or {}).get("name") or "")
+    for path in (os.path.join(REPORTS, f"{rid}.json"),
+                 os.path.join(REPORTS, f"{rid}.html")):
+        if os.path.exists(path):
+            os.remove(path)
+            n += 1
+    try:
+        import run_all
+        cache = run_all.CACHE
+        for suf in (".wav", ".asr.json", ".asr.json.ver", ".vision.json",
+                    ".vision.json.ver", ".dual.json", ".dual.json.ver",
+                    ".rows.json", "_frames.ver"):
+            path = os.path.join(cache, rid + suf)
+            if os.path.exists(path):
+                os.remove(path)
+                n += 1
+        frames = os.path.join(cache, f"{rid}_frames")
+        if os.path.isdir(frames):
+            shutil.rmtree(frames, ignore_errors=True)
+            n += 1
+    except Exception:
+        pass
+    if delete_media:
+        cands = []
+        if media_path:
+            cands.append(media_path)
+        if name:
+            cands += [os.path.join(MEDIA, name), os.path.join(REPORTS, "media", name)]
+        for path in cands:
+            if path and os.path.exists(path):
+                os.remove(path)
+                n += 1
+    return n
+
+
+@app.delete("/video/api/reports/{rid}")
+def delete_report(rid: str, delete_media: bool = True):
+    """删除历史报告及其缓存；delete_media=1（默认）同时删除上传原片。"""
+    if not _safe_id(rid):
+        return JSONResponse({"detail": "报告标识无效"}, status_code=400)
+    if _report_json(rid) is None and not os.path.exists(os.path.join(REPORTS, f"{rid}.html")):
+        return JSONResponse({"detail": "报告不存在"}, status_code=404)
+    removed = _delete_report_files(rid, delete_media=delete_media,
+                                   media_path=next((t.get("path") for t in TASKS.values()
+                                                    if t.get("report_id") == rid), None))
+    # 清理指向该报告的任务记录，避免列表残留“查看报告”死链
+    for tid in [t["id"] for t in TASKS.values() if t.get("report_id") == rid]:
+        TASKS.pop(tid, None)
+    _save_tasks()
+    return {"ok": True, "removed": removed}
 
 
 # ---------------- 报告接口 ----------------

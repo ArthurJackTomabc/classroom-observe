@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 """说话人判定：ASR 段 → 声纹嵌入 → 二分类（教师 / 学生），教师簇重映射为 0。
 
-v2 改进（相对 v1 手写 log-mel 统计 + KMeans）：
-- 优先 CAM++ 声纹嵌入（3D-Speaker，~28MB，onnxruntime 推理，无新依赖）；
-  模型缺失/失败自动回退到改进版 log-mel 统计特征（加能量过滤 + CMVN）。
-- 教师判定 = 发言时长最长的簇（课堂主讲通常占 60%+），并把教师簇
-  **重映射为 0**（修复 v1 “fuse 硬编码 cl==0” 的师生颠倒 bug）。
-- 短段（<0.5s）/低能量段标 -1；相邻同标签平滑，减少抖动。
+v3 改进（师生判定准确性，修复“教师独白被标成学生”的主因）：
+- CAM++ 优先走 sherpa-onnx 官方 SpeakerEmbeddingExtractor（内置正确的
+  kaldi fbank + CMN 预处理）；旧版手写 log-mel 直接喂 ONNX 与模型训练
+  预处理不一致，嵌入质量差。官方接口缺失时回退裸 ONNX，再回退 log-mel。
+- 聚类在 L2 归一化嵌入上直接 KMeans（近似余弦），不再做列标准化
+  （列标准化会破坏声纹的余弦几何）。
+- 置信度感知：到两簇中心距离差过小的段标 -1（待核），不硬塞进某一簇。
+- 教师判定 = 发言时长最长的簇，教师簇重映射为 0；info 里带 backend /
+  teacher_ratio / margin，供报告与融合层决定是否信任。
 
 接口保持兼容：assign_speakers(wav, segs) → clusters（教师=0）。
-新增 assign_speakers_ex → (clusters, teacher, info)，供 run_all 记录质量。
+assign_speakers_ex → (clusters, teacher, info)。
 """
 import time
 
@@ -38,7 +41,7 @@ def _read_wav(path):
 
 
 def _logmel(seg, n_mels=80, frame_len=400, hop=160):
-    """段音频 → log-mel (n_mels, T)。CAM++ 与回退特征共用。"""
+    """段音频 → log-mel (n_mels, T)。裸 ONNX 与回退特征共用。"""
     if seg.size < frame_len * 2:
         return None
     total = (seg.size - frame_len) // hop + 1
@@ -71,55 +74,75 @@ def _logmel_feature(seg, n_mels=40, max_frames=50):
 
 # ---------------- CAM++ 声纹 ----------------
 
-_CAMPP_SESS = None
+_CAMPP_EX = None      # sherpa-onnx 官方 extractor（首选）
+_CAMPP_SESS = None    # 裸 ONNX 会话（次选）
 _CAMPP_TRIED = False
 
 
-def _campp_session():
-    global _CAMPP_SESS, _CAMPP_TRIED
+def _campp_backend():
+    """→ (extractor, session)：至少一个非 None；都失败返回 (None, None)。"""
+    global _CAMPP_EX, _CAMPP_SESS, _CAMPP_TRIED
     if _CAMPP_TRIED:
-        return _CAMPP_SESS
+        return _CAMPP_EX, _CAMPP_SESS
     _CAMPP_TRIED = True
+    import os
+    from pipeline import config as C
+    path = C.CAMPP_MODEL
+    if not os.path.exists(path):
+        print(f"[speaker] CAM++ 模型缺失（{path}），用 log-mel 回退")
+        return None, None
+    # 1) sherpa-onnx 官方接口：预处理与模型匹配，质量最好
     try:
-        from pipeline import config as C
+        import sherpa_onnx
+        cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=path, num_threads=4, provider="cpu")
+        if cfg.validate():
+            _CAMPP_EX = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+            print(f"[speaker] CAM++ 声纹已加载（sherpa-onnx 官方接口, dim={_CAMPP_EX.dim}）")
+            return _CAMPP_EX, None
+    except Exception as e:
+        print(f"[speaker] sherpa-onnx 声纹接口不可用（{e}），尝试裸 ONNX")
+    # 2) 裸 ONNX（预处理不保证匹配，仅作兜底）
+    try:
         from pipeline.cuda_setup import setup as _cuda_setup
         _cuda_setup()
-        import os
         import onnxruntime as ort
-        path = C.CAMPP_MODEL
-        if not os.path.exists(path):
-            print(f"[speaker] CAM++ 模型缺失（{path}），用 log-mel 回退")
-            return None
         avail = ort.get_available_providers()
         prefer = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if p in avail]
         providers = (prefer + ["CPUExecutionProvider"])[:2] if prefer else ["CPUExecutionProvider"]
         so = ort.SessionOptions()
         so.log_severity_level = 3
         _CAMPP_SESS = ort.InferenceSession(path, sess_options=so, providers=providers)
-        print(f"[speaker] CAM++ 声纹已加载（{providers[0]}）")
+        print(f"[speaker] CAM++ 声纹已加载（裸 ONNX {providers[0]}，预处理未对齐，质量有限）")
     except Exception as e:
         print(f"[speaker] CAM++ 加载失败（{e}），用 log-mel 回退")
         _CAMPP_SESS = None
-    return _CAMPP_SESS
+    return _CAMPP_EX, _CAMPP_SESS
 
 
-def _campp_embed(sess, seg):
+def _campp_embed(backend, seg):
     """段音频 → CAM++ 嵌入（L2 归一化）。失败返回 None。"""
-    lm = _logmel(seg, n_mels=80)
-    if lm is None:
-        return None
+    ex, sess = backend
     try:
-        inp = sess.get_inputs()[0]
-        name, shape = inp.name, inp.shape
-        # shape 可能是 [1, 80, T] / [1, T, 80] / 动态轴(None)
-        if len(shape) >= 3 and shape[1] == 80:
-            x = lm[None, :, :]
-        elif len(shape) >= 3 and shape[2] == 80:
-            x = lm.T[None, :, :]
+        if ex is not None:
+            s = ex.create_stream()
+            s.accept_waveform(SR, seg)
+            s.input_finished()
+            if not ex.is_ready(s):
+                return None
+            e = np.asarray(ex.compute(s), dtype=np.float32).reshape(-1)
         else:
-            x = lm[None, :, :]
-        out = sess.run(None, {name: np.ascontiguousarray(x, dtype=np.float32)})[0]
-        e = np.asarray(out, dtype=np.float32).reshape(-1)
+            lm = _logmel(seg, n_mels=80)
+            if lm is None:
+                return None
+            inp = sess.get_inputs()[0]
+            name, shape = inp.name, inp.shape
+            if len(shape) >= 3 and shape[2] == 80:
+                x = lm.T[None, :, :]
+            else:
+                x = lm[None, :, :]
+            out = sess.run(None, {name: np.ascontiguousarray(x, dtype=np.float32)})[0]
+            e = np.asarray(out, dtype=np.float32).reshape(-1)
         n = float(np.linalg.norm(e))
         return e / n if n > 1e-9 else None
     except Exception:
@@ -129,15 +152,17 @@ def _campp_embed(sess, seg):
 def _embed_all(wav_path, segs):
     """返回 (feats, valid_idx, backend)。feats: (N, D) 归一化/标准化后特征。"""
     y = _read_wav(wav_path)
-    sess = _campp_session()
-    def collect(use_campp):
+    ex, sess = _campp_backend()
+    use_campp = ex is not None or sess is not None
+
+    def collect(campp):
         feats, valid = [], []
         for i, (a, b, _) in enumerate(segs):
             seg = y[max(0, int(a * SR)):max(0, int(b * SR))]
             if seg.size < int(0.5 * SR) or float(np.sqrt(np.mean(seg * seg) + 1e-12)) < 0.005:
                 continue
-            f = _campp_embed(sess, seg) if use_campp else _logmel_feature(seg)
-            if f is None and use_campp:
+            f = _campp_embed((ex, sess), seg) if campp else _logmel_feature(seg)
+            if f is None and campp:
                 # Mixing embedding spaces makes clustering invalid (and can crash stack).
                 return None, []
             if f is not None:
@@ -145,8 +170,8 @@ def _embed_all(wav_path, segs):
                 valid.append(i)
         return feats, valid
 
-    feats, valid = collect(sess is not None)
-    backend = "campp" if sess is not None else "logmel"
+    feats, valid = collect(use_campp)
+    backend = "campp" if use_campp else "logmel"
     if feats is None:
         print("[speaker] CAM++ 推理失败，全部段回退 log-mel")
         feats, valid = collect(False)
@@ -154,9 +179,42 @@ def _embed_all(wav_path, segs):
     if not feats:
         return None, [], "none"
     X = np.stack(feats)
-    # 统一标准化（CAM++ 嵌入已归一化，再做一次列标准化对 KMeans 更友好）
-    X = (X - X.mean(0)) / (X.std(0) + 1e-6)
+    if backend == "campp":
+        # 声纹嵌入已 L2 归一化：保持余弦几何，不做列标准化
+        X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-9)
+    else:
+        X = (X - X.mean(0)) / (X.std(0) + 1e-6)
     return X, valid, backend
+
+
+def _smooth_labels(segs, valid, labels, window=20.0):
+    """时间平滑：教师在讲台上连续讲解，孤立的簇标签翻转多为嵌入噪声。
+
+    对每个有效段，看前后 window 秒内相邻有效段的多数标签；
+    若多数占比 ≥0.7 且与自身不同、且自身两侧近邻都是多数派，则翻转。
+    """
+    labels = list(labels)
+    original = list(labels)
+    pos = {i: j for j, i in enumerate(valid)}
+    for j, i in enumerate(valid):
+        a, b = segs[i][0], segs[i][1]
+        neigh = []
+        for k in range(j - 1, -1, -1):
+            if a - segs[valid[k]][1] > window:
+                break
+            neigh.append(original[k])
+        for k in range(j + 1, len(valid)):
+            if segs[valid[k]][0] - b > window:
+                break
+            neigh.append(original[k])
+        if len(neigh) < 5:
+            continue
+        from collections import Counter
+        cnt = Counter(neigh)
+        top, n_top = cnt.most_common(1)[0]
+        if top != original[j] and n_top >= 5 and n_top / len(neigh) >= 0.8:
+            labels[j] = top
+    return labels
 
 
 def assign_speakers_ex(wav_path, segs, n_clusters=2):
@@ -168,24 +226,82 @@ def assign_speakers_ex(wav_path, segs, n_clusters=2):
         return [-1] * len(segs), 0, {"backend": backend, "valid": len(valid)}
     from sklearn.cluster import KMeans
     km = KMeans(n_clusters=n_clusters, n_init=10, random_state=0).fit(X)
+    labels = km.labels_
+    # 置信度：到两簇中心的距离差相对“簇间距”的比例；
+    # 边界附近（<12% 簇间距）的段标 -1 待核，远离边界的段保留判定。
+    dists = km.transform(X)  # (N, k)
+    own = dists[np.arange(len(valid)), labels]
+    other = np.min(np.where(np.arange(n_clusters)[None, :] == labels[:, None],
+                            np.inf, dists), axis=1)
+    margin = other - own
+    centers = km.cluster_centers_
+    sep = float(np.linalg.norm(centers[0] - centers[1])) + 1e-9
+    rel = margin / sep
+    unsure = rel < 0.12
+    # 时间平滑（只对确定段）：孤立翻转回归邻域多数派
+    labels = _smooth_labels(segs, valid, labels)
     dur = {}
     for j, i in enumerate(valid):
-        dur.setdefault(int(km.labels_[j]), 0.0)
-        dur[int(km.labels_[j])] += segs[i][1] - segs[i][0]
+        if unsure[j]:
+            continue
+        dur.setdefault(int(labels[j]), 0.0)
+        dur[int(labels[j])] += segs[i][1] - segs[i][0]
+    if not dur:
+        print("[speaker] 全部段置信度不足，标待核")
+        return [-1] * len(segs), 0, {"backend": backend, "valid": len(valid)}
     teacher_raw = max(dur, key=dur.get)
-    # 重映射：教师→0，其余按原标签顺序→1..（修复 v1 师生颠倒 bug）
-    others = sorted(k for k in dur if k != teacher_raw)
+    # 重映射：教师→0，其余按原标签顺序→1..
+    others = sorted(k for k in range(n_clusters) if k != teacher_raw)
     remap = {teacher_raw: 0}
     for k, v in zip(others, range(1, n_clusters)):
         remap[k] = v
     clusters = [-1] * len(segs)
     for j, i in enumerate(valid):
-        clusters[i] = remap[int(km.labels_[j])]
+        if not unsure[j]:
+            clusters[i] = remap[int(labels[j])]
+    # 超短段（<1.2s，如 "Excellent."/"好"）嵌入不可靠：
+    # 跟随时间上更近的可靠邻段（间隔<1.5s）标签，减少孤立误判。
+    # 注意 labels 与 valid 位置对齐（j/k），segs 用原始索引 i。
+    for j, i in enumerate(valid):
+        if unsure[j] or segs[i][1] - segs[i][0] >= 1.2:
+            continue
+        a, b = segs[i][0], segs[i][1]
+        best = None
+        for k in (j - 1, j + 1):
+            if not (0 <= k < len(valid)) or unsure[k]:
+                continue
+            na, nb = segs[valid[k]][0], segs[valid[k]][1]
+            gap = max(a - nb, na - b)
+            if gap < 1.5 and nb - na >= 1.2 and labels[k] != labels[j]:
+                if best is None or gap < best[0]:
+                    best = (gap, k)
+        if best is not None:
+            k = best[1]
+            labels[j] = labels[k]
+            clusters[i] = remap[int(labels[k])]
+    # 超短待核段（<1.2s，含嵌入阈值以下的碎片）：继承时间上最近的可靠邻段标签
+    confident = [(j, i) for j, i in enumerate(valid) if not unsure[j]]
+    for i in range(len(segs)):
+        if clusters[i] != -1 or segs[i][1] - segs[i][0] >= 1.2:
+            continue
+        a, b = segs[i][0], segs[i][1]
+        best = None
+        for j, k in confident:
+            na, nb = segs[k][0], segs[k][1]
+            if nb - na < 1.2:
+                continue
+            gap = max(a - nb, na - b)
+            if gap < 1.5 and (best is None or gap < best[0]):
+                best = (gap, k)
+        if best is not None:
+            clusters[i] = clusters[best[1]]
     teacher_ratio = dur[teacher_raw] / max(sum(dur.values()), 1e-9)
     print(f"[speaker] {len(valid)}/{len(segs)} 段有效, 后端 {backend}, "
-          f"簇时长 {dur}, 教师占比 {teacher_ratio:.2f}, 耗时 {time.time() - t0:.1f}s")
+          f"待核 {int(unsure.sum())}, 簇时长 {dur}, 教师占比 {teacher_ratio:.2f}, "
+          f"耗时 {time.time() - t0:.1f}s")
     return clusters, 0, {"backend": backend, "valid": len(valid),
-                         "teacher_ratio": round(teacher_ratio, 3), "dur": dur}
+                         "teacher_ratio": round(teacher_ratio, 3),
+                         "unsure": int(unsure.sum()), "dur": dur}
 
 
 def assign_speakers(wav_path, segs, n_clusters=2):

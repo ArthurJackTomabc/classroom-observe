@@ -109,14 +109,14 @@ def run(video_path, attach_media=True, progress=None):
     print(f"[run] 音轨完成, {time.time() - t:.0f}s")
     p1(0.5)
 
-    # 2. ASR（faster-whisper 自动语言检测，带缓存）
+    # 2. ASR（faster-whisper 自动语言检测，带缓存；用统一 16k wav，与声纹/VAD 同源）
     lang = None
     if _cache_ok(asr_json, cache_key):
         cached_asr = _json_load(asr_json)
         segs, lang = cached_asr["segments"], cached_asr["lang"]
         print(f"[run] ASR 缓存 {len(segs)} 段")
     else:
-        segs = asr.transcribe(video_path, asr_json, progress=stage('语音转写', 8, 47))
+        segs = asr.transcribe(wav, asr_json, progress=stage('语音转写', 8, 47))
         lang = getattr(segs, "lang", None)
         _json_dump({"segments": segs, "lang": lang}, asr_json)
         _cache_mark(asr_json, cache_key)
@@ -124,9 +124,13 @@ def run(video_path, attach_media=True, progress=None):
         lang = fuse.detect_lang(segs)
 
     # 3. VAD 补段（whisper 漏段）→ 合并排序
+    #    中文课用 Paraformer 第二引擎补；英语课用 whisper 自身补（无中文引擎可用）
     recovered = 0
     try:
-        extra = dual_asr.recover_gaps(wav, segs, lang=lang)
+        if lang == "zh":
+            extra = dual_asr.recover_gaps(wav, segs, lang=lang)
+        else:
+            extra = asr.recover_gaps_whisper(wav, segs, lang=lang)
         if extra:
             segs = sorted(list(segs) + extra, key=lambda r: r[0])
             recovered = len(extra)
@@ -147,7 +151,7 @@ def run(video_path, attach_media=True, progress=None):
         _cache_mark(dual_json, cache_key)
     else:
         dual = None
-    rows, meta = fuse.tag_rows(segs, clusters, dual, lang=lang)
+    rows, meta = fuse.tag_rows(segs, clusters, dual, lang=lang, speaker_info=spk_info)
     meta['speaker'] = spk_info
     meta['recovered'] = recovered
     print(f"[run] rows {len(rows)} 段, 教师 {sum(1 for r in rows if r[3])}, "
@@ -169,6 +173,8 @@ def run(video_path, attach_media=True, progress=None):
     meta['vision'] = {"model": vis.get("model"), "imgsz": vis.get("imgsz"),
                       "ep": vis.get("ep"), "windows": len(windows),
                       "behavior_events": vis.get("behavior_events", []),
+                      "teacher_zone_y": vis.get("teacher_zone_y"),
+                      "zone_auto": vis.get("zone_auto"),
                       "leg_visible_windows": sum(bool(w.get("legs_visible")) for w in windows),
                       "sampled_windows": sum(bool(w.get("sampled_frames")) for w in windows)}
 

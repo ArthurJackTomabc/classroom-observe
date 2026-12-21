@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
 """画面识别：YOLO11-pose 逐秒推理 + 姿态规则 → 每 2s 画面指标。
 
-v2 改进（相对 v1）：
-- 输入边长/置信度/模型（n/s）走 pipeline.config（远景课堂建议 s + 1280）。
-- 姿态规则加尺度归一化（肩-髋距离为尺度）+ 低头信号，减少远景误检。
-- 帧→窗口按实际抽帧率对齐（不再假设帧序号==秒），窗口间 3 点中值平滑。
-- 输出新增 handup_ratio / write_ratio（相对人数），供 fuse 用比例而非绝对人数
-  （班级人数/机位变化时绝对阈值必失效）。
+v3 改进（举手/站立/伏案误报的主因是“教师手势被当成全班行为”）：
+- 讲台区分离：教师在画面上部讲台做手势（指点板书、抬手讲解）会被 v2
+  当成学生举手/站立。v3 自动估计讲台区（帧上部持续存在的大目标），
+  行为计数只统计学生区；讲台区人数单独输出。可用 CLASSROOM_TEACHER_ZONE
+  显式指定 y 边界（画面高度比例）。
+- 举手阈值收紧：腕需高于肩 0.35 倍肩髋距（v2 为 0.15，教师板书手势大量误报），
+  且腕需高于鼻或肘部上抬佐证；窗口内需 ≥2/3 采样帧持续才计数（去单帧抖动）。
+- 伏案（write）需鼻明显低于肩线（0.25 倍尺度，v2 为 0.05）且双腕在桌面高度带。
+- 行为事件需 ≥2 个连续窗口（约 4s）才输出，单窗口毛刺不再进候选列表。
+- 窗口统计输出中位数为主（max 易被单帧误检拉爆），raw 峰值单独保留供复核。
 
 推理：onnxruntime（DML/CUDA 优先，CPU 兜底），输出 [1, 56, 8400]。
-姿态规则（COCO17：0鼻 5/6肩 9/10腕 11/12髋）：
-- 举手：腕高于同侧肩（留 15% 肩髋距边距）
-- 书写/伏案：腕在肩髋之间且鼻低于肩线（低头）
-- 人群髋部中位 y：起立/走动的群体信号
-- 场景切换：相邻窗口 HSV 直方图相关度
+姿态规则（COCO17：0鼻 5/6肩 9/10腕 7/8肘 11/12髋）。
 """
 import json
 import os
@@ -25,6 +25,8 @@ from pipeline import config as C
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 WIN = 2.0
+# 讲台区自动估计的兜底边界（画面高度比例）：上部 32% 视为讲台候选区
+_ZONE_FALLBACK = 0.32
 
 
 def ensure_onnx():
@@ -111,65 +113,118 @@ def _standing_candidate(k):
     return False, observable
 
 
-def behavior_events(windows, dur, win=WIN):
-    """Merge adjacent positive sampled windows into reviewable candidate intervals."""
+def behavior_events(windows, dur, win=WIN, min_windows=2):
+    """Merge adjacent positive sampled windows into reviewable candidate intervals.
+
+    v3: 至少 min_windows 个连续正窗口才成为候选事件（过滤单窗口毛刺）。
+    站立要求 ≥2 人同时站立：单人站立几乎总是讲台上的教师，
+    学生起立回答问题表现为“教师+学生”，全班起立表现为多人。
+    """
     events = []
-    for kind, key, label in (("handup", "handup_raw", "疑似举手"),
-                              ("standing", "standing", "疑似站立")):
+    for kind, key, label, min_count in (("handup", "handup_raw", "疑似举手", 1),
+                                        ("standing", "standing_raw", "疑似站立", 2)):
         current = None
+        nwin = 0
         for w in windows:
             count = w.get(key, 0)
             start, end = w['t0'], min(dur, w['t0'] + win)
-            if count > 0:
+            if count >= min_count:
                 if current is not None and abs(current['end'] - start) < 0.01:
                     current['end'] = end
                     current['peak'] = max(current['peak'], count)
+                    nwin += 1
+                    current['_nwin'] = nwin
                 else:
                     current = {'kind': kind, 'label': label, 'start': start,
-                               'end': end, 'peak': count}
+                               'end': end, 'peak': count, '_nwin': 1}
+                    nwin = 1
                     events.append(current)
             else:
                 current = None
+                nwin = 0
+    events = [e for e in events if e.pop('_nwin', min_windows) >= min_windows]
     return sorted(events, key=lambda e: (e['start'], e['kind']))
 
 
-def _frame_stats(kpts):
-    """一帧关键点 (n,17,3) → (人数, 举手, 伏案, 髋中位, 站立候选, 腿部可观察人数)。
+def _person_flags(k):
+    """单人关键点 → (handup, write_pose, standing, legs_visible, hip_y, head_y, torso, top_y)。
 
-    尺度归一化：以同人肩-髋垂直距离为尺度，远近/机位变化不敏感。
+    尺度归一化：以同人肩-髋垂直距离为尺度。阈值收紧（见模块注释）。
+    top_y 为人体上沿（鼻/肩/腕/髋中可见的最小 y），用于讲台区判定，
+    比单用鼻部更稳健（教师低头板书时鼻部可能低于学生）。
+    """
+    nose = k[0]
+    l_w, r_w = k[9], k[10]
+    l_e, r_e = k[7], k[8]
+    l_sh, r_sh = k[5], k[6]
+    hip = k[11] if k[11][2] > .3 else k[12]
+    scale = abs(hip[1] - l_sh[1]) if (hip[2] > .3 and l_sh[2] > .3) else 50.0
+    scale = max(scale, 20.0)
+    # 举手：腕高于同侧肩 0.35 倍尺度，且（高于鼻 或 同侧肘也抬到肩线以上）
+    margin = 0.35 * scale
+    def _raised(w, sh, e):
+        if not (w[2] > .4 and sh[2] > .4 and w[1] < sh[1] - margin):
+            return False
+        above_head = nose[2] > .3 and w[1] < nose[1]
+        elbow_up = e[2] > .3 and e[1] < sh[1] + 0.1 * scale
+        # 鼻/肘都不可见时无法佐证，退回腕部高度判据
+        no_corroboration = nose[2] <= .3 and e[2] <= .3
+        return above_head or elbow_up or no_corroboration
+    raised = _raised(l_w, l_sh, l_e) or _raised(r_w, r_sh, r_e)
+    # 伏案：鼻明显低于肩线（0.25 倍尺度）+ 腕在肩髋之间（桌面高度带）
+    head_down = nose[2] > .3 and l_sh[2] > .3 and nose[1] > l_sh[1] + 0.25 * scale
+    def _wrist_desk(w):
+        return (w[2] > .3 and l_sh[2] > .3 and hip[2] > .3
+                and l_sh[1] + 0.2 * scale < w[1] < hip[1])
+    write_pose = head_down and (_wrist_desk(l_w) or _wrist_desk(r_w))
+    stand, visible = _standing_candidate(k)
+    hip_y = float(hip[1]) if hip[2] > .3 else None
+    head_y = float(nose[1]) if nose[2] > .3 else (float(min(l_sh[1], r_sh[1]))
+                                                if min(l_sh[2], r_sh[2]) > .3 else None)
+    torso = float(scale)
+    vis_y = [float(k[i][1]) for i in (0, 5, 6, 9, 10, 11, 12) if k[i][2] > .3]
+    top_y = min(vis_y) if vis_y else None
+    return int(raised), int(write_pose), int(stand), int(visible), hip_y, head_y, torso, top_y
+
+
+def _frame_stats(kpts, zone_y=None, box_h=None, img_h=None):
+    """一帧关键点 (n,17,3) → 统计 dict。zone_y: 讲台区 y 边界（像素），None=不分区。
+
+    学生行为（举手/伏案/站立）只统计 zone_y 以下的目标；讲台区目标只计人数。
+    box_h: 每人检测框高度（像素）；超过半屏的近景大目标视为上台呈现者，
+    其指屏幕/板书手势不计入学生举手。
     """
     n = kpts.shape[0]
+    out = dict(n=n, n_student=0, n_teacher_zone=0, handup=0, write=0,
+               standing=0, legs_visible=0, hips=[], heads=[], torsos=[])
     if n == 0:
-        return 0, 0, 0, None, 0, 0
-    handup = 0
-    write_pose = 0
-    hips = []
-    standing = observable = 0
-    for k in kpts:
-        stand, visible = _standing_candidate(k)
-        standing += int(stand)
-        observable += int(visible)
-        nose = k[0]
-        l_w, r_w = k[9], k[10]
-        l_sh, r_sh, hip = k[5], k[6], k[11]
-        # 尺度：肩-髋距离（缺失时用固定 50px 兜底）
-        scale = abs(hip[1] - l_sh[1]) if (hip[2] > .3 and l_sh[2] > .3) else 50.0
-        scale = max(scale, 20.0)
-        margin = 0.15 * scale
-        raised = ((l_w[2] > .3 and l_sh[2] > .3 and l_w[1] < l_sh[1] - margin) or
-                  (r_w[2] > .3 and r_sh[2] > .3 and r_w[1] < r_sh[1] - margin))
-        if raised:
-            handup += 1
-        # 伏案：腕在肩髋之间 + 低头（鼻低于肩线）
-        head_down = nose[2] > .3 and l_sh[2] > .3 and nose[1] > l_sh[1] + 0.05 * scale
-        wrist_mid = (l_w[2] > .3 and l_sh[2] > .3 and hip[2] > .3
-                     and l_sh[1] < l_w[1] < hip[1])
-        if wrist_mid and head_down:
-            write_pose += 1
-        if hip[2] > .3:
-            hips.append(hip[1])
-    hip_med = float(np.median(hips)) if hips else None
-    return n, handup, write_pose, hip_med, standing, observable
+        out["hip_med"] = None
+        return out
+    for pi, k in enumerate(kpts):
+        raised, write_pose, stand, visible, hip_y, head_y, torso, top_y = _person_flags(k)
+        # 用人体上沿（top_y）判定讲台区：站立教师躯干上沿在画面上部，
+        # 若用髋部会把站立教师（髋在画面中部）误判为学生。
+        cy = top_y if top_y is not None else (head_y if head_y is not None else hip_y)
+        in_zone = zone_y is not None and cy is not None and cy < zone_y
+        # 近景大目标（上台呈现者/教师特写）：手势不计学生行为
+        if (box_h is not None and img_h and pi < len(box_h)
+                and box_h[pi] > 0.5 * img_h):
+            in_zone = True
+        if in_zone:
+            out["n_teacher_zone"] += 1
+            continue
+        out["n_student"] += 1
+        out["handup"] += raised
+        out["write"] += write_pose
+        out["standing"] += stand
+        out["legs_visible"] += visible
+        if hip_y is not None:
+            out["hips"].append(hip_y)
+        if head_y is not None:
+            out["heads"].append(head_y)
+        out["torsos"].append(torso)
+    out["hip_med"] = float(np.median(out["hips"])) if out["hips"] else None
+    return out
 
 
 def _median3(vals):
@@ -184,8 +239,38 @@ def _median3(vals):
     return out
 
 
+def _estimate_zone(frame_stats, img_h):
+    """自动估计讲台区 y 边界：帧上部持续存在的最大目标（教师近景）。
+
+    取每帧“头部 y 最小(最靠上)且躯干尺度最大”的目标头部位置，
+    全片取中位数；若该位置在画面上部 40% 且其躯干显著大于学生中位，
+    边界取 (教师髋部 y + 学生头部上沿) / 2 的稳健近似。失败用兜底比例。
+    """
+    cand = []
+    for st in frame_stats:
+        if not st["heads"] or not st["torsos"]:
+            continue
+        # 最靠上的人
+        i = int(np.argmin(st["heads"]))
+        cand.append((st["heads"][i], st["torsos"][i]))
+    if len(cand) < 10:
+        return _ZONE_FALLBACK * img_h, False
+    heads = np.array([c[0] for c in cand])
+    torsos = np.array([c[1] for c in cand])
+    top_head = float(np.median(heads))
+    top_torso = float(np.median(torsos))
+    all_torsos = [t for st in frame_stats for t in st["torsos"]]
+    med_torso = float(np.median(all_torsos)) if all_torsos else top_torso
+    # 教师近景特征：头部位于上 40% 且躯干尺度 ≥ 学生中位 1.3 倍
+    if top_head < 0.40 * img_h and top_torso >= 1.3 * med_torso:
+        # 边界放在教师头部下方约 2.5 个躯干尺度处（教师髋部以下留学生区）
+        zone = min(top_head + 2.5 * top_torso, 0.45 * img_h)
+        return float(max(zone, 0.15 * img_h)), True
+    return _ZONE_FALLBACK * img_h, False
+
+
 def analyze(frames_dir, dur, out_json, conf=None, progress=None):
-    """抽帧目录 → per-2s 窗口统计 JSON。"""
+    """抽帧目录 → per-2s 窗口统计 JSON（两遍：先全帧检测定讲台区，再分区统计）。"""
     import cv2
     conf = C.YOLO_CONF if conf is None else conf
     size = C.YOLO_IMGSZ
@@ -205,17 +290,22 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
     if not frames:
         raise FileNotFoundError(f"抽帧目录为空: {frames_dir}")
     n_win = int(np.ceil(dur / WIN))
-    # 实际抽帧率（帧数/时长），用于帧→窗口对齐（兼容非整数 fps）
     fps_actual = max(len(frames) / max(dur, 1e-6), 1e-6)
-    agg = [{"n": [], "hand": [], "write": [], "hip": [], "standing": [], "legs_visible": []} for _ in range(n_win)]
+
+    # ---- 第 1 遍：逐帧推理，缓存关键点（内存中 17*3*float32*人数，45min 课约几十 MB）----
+    per_frame = []
+    img_h = None
     for i, fp in enumerate(frames):
         img = cv2.imread(fp, cv2.IMREAD_COLOR)
         if img is None:
+            per_frame.append(None)
             continue
+        if img_h is None:
+            img_h = img.shape[0]
         blob, x0, y0, r = _letterbox(img, size)
         out = sess.run(None, {inp_name: blob})[0]
         if progress and i % 10 == 0:
-            progress(i / max(len(frames), 1))
+            progress(0.7 * i / max(len(frames), 1))
         pred = out[0]
         scores = pred[4]
         sel_raw = np.where(scores > conf)[0]
@@ -235,19 +325,43 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
             kpts[:, :, 0] = (kp[:, 0, :].T - x0) / r
             kpts[:, :, 1] = (kp[:, 1, :].T - y0) / r
             kpts[:, :, 2] = kp[:, 2, :].T
+            box_h = bh[sel] / r
         else:
             kpts = np.zeros((0, 17, 3), np.float32)
-        n, hand, write, hip, standing, legs_visible = _frame_stats(kpts)
+            box_h = np.zeros(0, np.float32)
+        per_frame.append((kpts, box_h))
+    img_h = img_h or size
+
+    # ---- 讲台区：显式配置优先，否则自动估计 ----
+    if C.TEACHER_ZONE_Y >= 0:
+        zone_y = C.TEACHER_ZONE_Y * img_h
+        zone_auto = False
+    else:
+        probe = [_frame_stats(k) for k, _ in per_frame[::3] if k is not None]
+        zone_y, zone_auto = _estimate_zone(probe, img_h)
+    print(f"[vision] 讲台区边界 y={zone_y:.0f}/{img_h} "
+          f"({'自动估计' if zone_auto else ('配置' if C.TEACHER_ZONE_Y >= 0 else '兜底比例')})")
+
+    # ---- 第 2 遍：分区统计 → 窗口聚合 ----
+    agg = [{"n": [], "n_student": [], "n_tz": [], "hand": [], "write": [],
+            "hip": [], "standing": [], "legs_visible": []} for _ in range(n_win)]
+    for i, item in enumerate(per_frame):
+        if item is None:
+            continue
+        kpts, box_h = item
+        st = _frame_stats(kpts, zone_y, box_h=box_h, img_h=img_h)
         wi = min(int((i / fps_actual) // WIN), n_win - 1)
         a = agg[wi]
-        a["n"].append(n)
-        a["hand"].append(hand)
-        a["write"].append(write)
-        a["standing"].append(standing)
-        a["legs_visible"].append(legs_visible)
-        if hip is not None:
-            a["hip"].append(hip)
-    # 场景切换：每窗口取首帧 HSV 直方图，与上一窗口比较（与窗口严格对齐）
+        a["n"].append(st["n"])
+        a["n_student"].append(st["n_student"])
+        a["n_tz"].append(st["n_teacher_zone"])
+        a["hand"].append(st["handup"])
+        a["write"].append(st["write"])
+        a["standing"].append(st["standing"])
+        a["legs_visible"].append(st["legs_visible"])
+        if st["hip_med"] is not None:
+            a["hip"].append(st["hip_med"])
+    # 场景切换：每窗口取首帧 HSV 直方图，与上一窗口比较
     cuts = [1.0] * n_win
     prev = None
     step = max(1, int(round(fps_actual * WIN)))
@@ -264,30 +378,49 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
         prev = hist
     all_hips = [hh for a in agg for hh in a["hip"]]
     hip_base = float(np.median(all_hips)) if all_hips else None
+
+    def _persistent(vals, frac=0.6):
+        """窗口内 ≥frac 采样帧出现才算数（去单帧毛刺）；返回持续值的众数近似（中位数）。"""
+        if not vals:
+            return 0
+        pos = [v for v in vals if v > 0]
+        if len(pos) < max(1, int(np.ceil(frac * len(vals)))):
+            return 0
+        return int(np.median(pos))
+
     raw_n = [int(np.median(a["n"])) if a["n"] else 0 for a in agg]
-    raw_hand = [int(max(a["hand"], default=0)) for a in agg]
-    raw_write = [int(max(a["write"], default=0)) for a in agg]
+    raw_ns = [int(np.median(a["n_student"])) if a["n_student"] else 0 for a in agg]
+    raw_hand = [_persistent(a["hand"]) for a in agg]
+    raw_write = [_persistent(a["write"], 0.5) for a in agg]
+    raw_stand = [_persistent(a["standing"], 0.5) for a in agg]
     sm_n = _median3([float(v) for v in raw_n])
+    sm_ns = _median3([float(v) for v in raw_ns])
     sm_hand = _median3([float(v) for v in raw_hand])
     sm_write = _median3([float(v) for v in raw_write])
+    sm_stand = _median3([float(v) for v in raw_stand])
     windows = []
     for wi, a in enumerate(agg):
         hip_med = float(np.median(a["hip"])) if a["hip"] else None
         n_sm = int(round(sm_n[wi])) if sm_n[wi] is not None else raw_n[wi]
+        ns_sm = int(round(sm_ns[wi])) if sm_ns[wi] is not None else raw_ns[wi]
         hand_sm = int(round(sm_hand[wi])) if sm_hand[wi] is not None else raw_hand[wi]
         write_sm = int(round(sm_write[wi])) if sm_write[wi] is not None else raw_write[wi]
+        stand_sm = int(round(sm_stand[wi])) if sm_stand[wi] is not None else raw_stand[wi]
         windows.append({
             "t0": round(wi * WIN, 1),
             "n": n_sm,
+            "n_student": ns_sm,
+            "n_teacher_zone": int(np.median(a["n_tz"])) if a["n_tz"] else 0,
             "handup": hand_sm,
-            # Raw peak retains brief candidates; smoothed activity features stay separate.
             "handup_raw": raw_hand[wi],
-            "standing": max(a["standing"], default=0),
+            "standing": stand_sm,
+            "standing_raw": raw_stand[wi],
             "legs_visible": max(a["legs_visible"], default=0),
             "sampled_frames": len(a["n"]),
             "write": write_sm,
-            "handup_ratio": round(min(hand_sm / n_sm, 1.0), 3) if n_sm else 0.0,
-            "write_ratio": round(min(write_sm / n_sm, 1.0), 3) if n_sm else 0.0,
+            # 比例分母用学生区人数（讲台区教师不算全班）
+            "handup_ratio": round(min(hand_sm / ns_sm, 1.0), 3) if ns_sm else 0.0,
+            "write_ratio": round(min(write_sm / ns_sm, 1.0), 3) if ns_sm else 0.0,
             "hip_med": hip_med,
             "hip_shift": round(100 * (hip_med - hip_base) / hip_base, 1)
                          if (hip_med is not None and hip_base) else None,
@@ -295,8 +428,11 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
         })
     data = {"dur": dur, "win": WIN, "windows": windows, "ep": ep,
             "model": C.YOLO_MODEL, "imgsz": size, "conf": conf,
-            "behavior_events": behavior_events(windows, dur)}
+            "teacher_zone_y": round(zone_y / img_h, 3), "zone_auto": zone_auto,
+            "behavior_events": behavior_events(windows, dur,
+                                               min_windows=min(3, max(1, n_win)))}
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
-    print(f"[vision] {len(frames)} 帧 → {n_win} 窗口, 后端 {ep}, 耗时 {time.time() - t0:.1f}s")
+    print(f"[vision] {len(frames)} 帧 → {n_win} 窗口, 后端 {ep}, "
+          f"候选事件 {len(data['behavior_events'])}, 耗时 {time.time() - t0:.1f}s")
     return data

@@ -8,7 +8,8 @@ import sys
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "data", "media")
-FF = r"D:/Python/Python312/Lib/site-packages/imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe"
+import imageio_ffmpeg
+FF = imageio_ffmpeg.get_ffmpeg_exe()
 
 # (voice, text, gap_after_sec)  Aria=教师, Guy=学生
 LINES = [

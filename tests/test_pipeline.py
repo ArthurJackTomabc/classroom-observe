@@ -17,7 +17,7 @@ def test_pipeline_cache():
         root = Path(tmp)
         source = root / 'lesson.mp4'
         source.write_bytes(b'first')
-        calls = {'asr': 0, 'vision': 0, 'dual': 0}
+        calls = {'asr': 0, 'vision': 0, 'dual': 0, 'en_recover': 0}
         def transcribe(*args, **kwargs):
             calls['asr'] += 1
             result = asr.Transcript([[0, 2, 'hello class']])
@@ -34,22 +34,28 @@ def test_pipeline_cache():
         def no_dual(*args, **kwargs):
             calls['dual'] += 1
             raise AssertionError('English must not use Chinese ASR')
+        def en_recover(*args, **kwargs):
+            calls['en_recover'] += 1
+            return []
+        def zh_recover(*args, **kwargs):
+            raise AssertionError('English must not use Chinese gap recovery')
         with patch.object(run_all, 'CACHE', str(root / 'cache')), \
              patch.object(run_all, 'REPORTS', str(root / 'reports')), \
              patch.object(run_all, '_duration', return_value=2), \
              patch.object(extract, 'extract_audio'), patch.object(extract, 'extract_frames', side_effect=frames), \
              patch.object(asr, 'transcribe', side_effect=transcribe), \
-             patch.object(dual_asr, 'recover_gaps', return_value=[]), \
+             patch.object(asr, 'recover_gaps_whisper', side_effect=en_recover), \
+             patch.object(dual_asr, 'recover_gaps', side_effect=zh_recover), \
              patch.object(dual_asr, 'transcribe_segments', side_effect=no_dual), \
              patch.object(speaker, 'assign_speakers_ex', return_value=([0], 0, {})), \
              patch.object(vision, 'analyze', side_effect=analyze), \
              patch.object(build_report, 'build', return_value='report.html'):
             run_all.run(str(source), attach_media=False)
             run_all.run(str(source), attach_media=False)
-            assert calls == {'asr': 1, 'vision': 1, 'dual': 0}, calls
+            assert calls == {'asr': 1, 'vision': 1, 'dual': 0, 'en_recover': 2}, calls
             source.write_bytes(b'second')
             run_all.run(str(source), attach_media=False)
-            assert calls == {'asr': 2, 'vision': 2, 'dual': 0}, calls
+            assert calls == {'asr': 2, 'vision': 2, 'dual': 0, 'en_recover': 3}, calls
             data = json.loads(next((root / 'reports').glob('*.json')).read_text())
             assert data['lang'] == 'en'
 

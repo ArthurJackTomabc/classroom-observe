@@ -7,11 +7,12 @@ labels: 14 类，与 codex 版页面索引完全一致。
 双引擎：关键词/活动判定在 whisper 与 Paraformer 两份文本上取并集，展示文本保留 whisper
 （带标点）；meta={'lang','dual','agree'} 记录语言与一致率。
 
-v2 改进（相对 v1 子串+固定优先级）：
-- 英文按词边界匹配（修复 so→also 误命中）；中文子串 + 命中数计分。
-- 教学用语按命中数计分取最大（修复“问候永远赢”），补齐感受相关(8)。
-- 提问判定扩充词表；活动判定用画面比例（write_ratio/handup_ratio）而非绝对人数，
-  并同时看前后教师文本；活动段平滑 + 全片覆盖（无空洞）。
+v3 改进（师生与活动误判）：
+- 声纹可信（CAM++ 且教师占比 ≥0.55）时关闭激进的文本回捞，只保留强口吻兜底；
+  log-mel 回退时保留 v2 回捞。修复“教师声纹被聚类错分后又被文本规则乱补”的叠加误差。
+- 提问/用语判定只看主引擎文本 + 双引擎一致的部分：Paraformer 幻觉词不再单独触发标签。
+- 活动判定用学生区比例（vision v3 的 write_ratio/handup_ratio 分母已剔除教师），
+  小组讨论需讨论指令或高学生碎语占比，自主学习需持续伏案。
 """
 import difflib
 import re
@@ -59,10 +60,14 @@ ZH = dict(
 )
 # ---------------- 英文词表 ----------------
 EN = dict(
-    GEN_Q=['?'],
+    GEN_Q=['?', 'what', 'why', 'how', 'when', 'where', 'which', 'who', 'whose',
+           'can you', 'could you', 'would you', 'do you', 'does it', 'did you',
+           'is it', 'are there', 'is there', 'any questions', 'right?',
+           'anyone', 'anybody', 'shall we'],
     EXPL=['why', 'how', 'what do you think', 'explain', 'compare', 'reason', 'conclude',
           'summarize', 'any ideas', 'tell me', 'find out', 'figure out', 'in your own words',
-          'what happens if', 'can you describe', 'what if', 'do you agree', 'can you explain'],
+          'what happens if', 'can you describe', 'what if', 'do you agree', 'can you explain',
+          'justify', 'prove', 'derive', 'what makes', 'how come', 'what causes'],
     GREET=['good morning', 'good afternoon', 'hello everyone', 'class begins', 'sit down',
            'goodbye', 'see you next', 'hello class'],
     PRAISE=['well done', 'good job', 'excellent', 'wonderful', 'perfect', 'clap', 'bravo',
@@ -100,13 +105,16 @@ def detect_lang(segments):
 
 def _hit(text_low, words, lang):
     if lang == 'en':
-        return any(re.search(r'\b' + re.escape(w) + r'\b', text_low) for w in words)
+        # 字母数字/连字符边界：避免 'present' 前缀命中 'present-positive' 复合词
+        return any(re.search(r'(?<![a-z0-9-])' + re.escape(w) + r'(?![a-z0-9-])',
+                             text_low) for w in words)
     return any(w in text_low for w in words)
 
 
 def _count_hits(text_low, words, lang):
     if lang == 'en':
-        return sum(1 for w in words if re.search(r'\b' + re.escape(w) + r'\b', text_low))
+        return sum(1 for w in words if re.search(
+            r'(?<![a-z0-9-])' + re.escape(w) + r'(?![a-z0-9-])', text_low))
     return sum(1 for w in words if w in text_low)
 
 
@@ -144,8 +152,12 @@ def _tag_question(t1, t2, W, lang):
     return -1
 
 
-def tag_rows(segments, clusters, dual=None, lang=None):
-    """ASR 段 + 说话人簇号 (+第二引擎文本) → rows, meta。教师簇=0（speaker 已重映射）。"""
+def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
+    """ASR 段 + 说话人簇号 (+第二引擎文本) → rows, meta。教师簇=0（speaker 已重映射）。
+
+    speaker_info: assign_speakers_ex 的 info；CAM++ 且教师占比高时视为可信声纹，
+    关闭激进的文本回捞（v2 回捞会把学生齐读/回答误标成教师）。
+    """
     lang = lang or detect_lang(segments)
     W = WORDS[lang]
     rows = []
@@ -157,7 +169,10 @@ def tag_rows(segments, clusters, dual=None, lang=None):
         q = _tag_question(text, t2 or '', W, lang) if is_teacher else -1
         lg = _tag_language(text, t2 or '', W, lang) if is_teacher else -1
         rows.append([round(a, 2), round(b, 2), text, is_teacher, q, lg])
-    agree = _rescue_teacher(rows, lang, dual)
+    trust = bool(speaker_info and speaker_info.get('backend') == 'campp'
+                 and (speaker_info.get('teacher_ratio') or 0) >= 0.55)
+    _rescue_cluster(rows, clusters, lang, dual)
+    agree = _rescue_teacher(rows, lang, dual, trust_voiceprint=trust)
     n_t = sum(1 for r in rows if r[3])
     meta = {'lang': lang,
             'dual': {i: (dual[i]['text'] if isinstance(dual[i], dict) else dual[i])
@@ -165,6 +180,7 @@ def tag_rows(segments, clusters, dual=None, lang=None):
             'agree': agree,
             'n_teacher': n_t,
             'n_student': len(rows) - n_t,
+            'voiceprint_trusted': trust,
             'speaker_unknown': [i for i, cl in enumerate(clusters) if cl == -1]}
     return rows, meta
 
@@ -179,8 +195,41 @@ def _dual_texts(rows, dual, i):
     return rows[i][2], t2
 
 
-def _rescue_teacher(rows, lang, dual):
-    """声纹误归纠偏：教师口吻的学生段回捞为教师（双引擎文本特征兜底），重算标签。"""
+def _rescue_cluster(rows, clusters, lang, dual):
+    """簇级回捞：声纹把同一教师拆成多簇时，非教师簇若大比例含教师口吻/讲解
+    特征（≥50% 且 ≥3 段），整簇回捞为教师。比逐段回捞更稳，短片段也适用。
+    学生齐读簇偶含“我们”但达不到半数讲解特征，不会被误捞。
+    """
+    W = WORDS[lang]
+    from collections import defaultdict
+    groups = defaultdict(list)
+    for i, cl in enumerate(clusters):
+        if cl not in (0, -1):
+            groups[cl].append(i)
+    for cl, idxs in groups.items():
+        if len(idxs) < 3:
+            continue
+        n_t = 0
+        for i in idxs:
+            t1, t2 = _dual_texts(rows, dual, i)
+            both = (t1 + ' ' + t2).lower()
+            if (_hit(both, W['T_STRONG'], lang) or _hit(both, W['LECT'], lang)
+                    or (_hit(both, W['T_SOFT'], lang) and len(both) >= 14)):
+                n_t += 1
+        if n_t >= 3 and n_t / len(idxs) >= 0.5:
+            for i in idxs:
+                rows[i][3] = True
+                t1, t2 = _dual_texts(rows, dual, i)
+                rows[i][4] = _tag_question(t1, t2, W, lang)
+                rows[i][5] = _tag_language(t1, t2, W, lang)
+
+
+def _rescue_teacher(rows, lang, dual, trust_voiceprint=False):
+    """声纹误归纠偏：教师口吻的学生段回捞为教师（双引擎文本特征兜底），重算标签。
+
+    trust_voiceprint=True（CAM++ 且教师占比高）时只做单段强口吻回捞，
+    不做 T_SOFT/长块回捞——声纹可信时这些规则弊大于利（学生齐读“我们…”会被误捞）。
+    """
     W = WORDS[lang]
     stu = [i for i, r in enumerate(rows) if not r[3]]
     marks = set()
@@ -189,25 +238,26 @@ def _rescue_teacher(rows, lang, dual):
         both = (t1 + ' ' + t2).lower()
         if _hit(both, W['T_STRONG'], lang):
             marks.add(i)
-        elif _hit(both, W['T_SOFT'], lang) and len(both) >= 14:
+        elif not trust_voiceprint and _hit(both, W['T_SOFT'], lang) and len(both) >= 14:
             marks.add(i)
-    # 相邻学生段拼块，长块含讲解特征 → 整块回捞（教师独白被误归的典型形态）
-    blocks, cur = [], None
-    for i in stu:
-        if cur and rows[i][0] - cur[1] < 2:
-            cur[1] = rows[i][1]
-            cur[2].append(i)
-        else:
-            if cur:
-                blocks.append(cur)
-            cur = [rows[i][0], rows[i][1], [i]]
-    if cur:
-        blocks.append(cur)
-    for b in blocks:
-        n_lect = sum(_hit((_dual_texts(rows, dual, i)[0] + _dual_texts(rows, dual, i)[1]).lower(),
-                          W['LECT'], lang) for i in b[2])
-        if (b[1] - b[0]) >= 6 and n_lect >= 2:
-            marks.update(b[2])
+    if not trust_voiceprint:
+        # 相邻学生段拼块，长块含讲解特征 → 整块回捞（教师独白被误归的典型形态）
+        blocks, cur = [], None
+        for i in stu:
+            if cur and rows[i][0] - cur[1] < 2:
+                cur[1] = rows[i][1]
+                cur[2].append(i)
+            else:
+                if cur:
+                    blocks.append(cur)
+                cur = [rows[i][0], rows[i][1], [i]]
+        if cur:
+            blocks.append(cur)
+        for b in blocks:
+            n_lect = sum(_hit((_dual_texts(rows, dual, i)[0] + _dual_texts(rows, dual, i)[1]).lower(),
+                              W['LECT'], lang) for i in b[2])
+            if (b[1] - b[0]) >= 6 and n_lect >= 2:
+                marks.update(b[2])
     for i in range(len(rows)):
         if not rows[i][3] and i in marks:
             rows[i][3] = True
@@ -241,32 +291,40 @@ def _win_stat(windows, a, b):
         write=int(np.median([w['write'] for w in ws])),
         hip_shift=float(np.median(hips)) if hips else 0.0,
         cut=min((w['cut'] for w in ws), default=1.0),
-        n=int(np.median([w['n'] for w in ws])),
-        handup_ratio=float(max(hand_ratios)) if hand_ratios else 0.0,
+        n=int(np.median([w.get('n_student', w['n']) for w in ws])),
+        handup_ratio=float(np.median(hand_ratios)) if hand_ratios else 0.0,
         write_ratio=float(np.median(write_ratios)) if write_ratios else 0.0,
     )
 
 
 def _assign_gap(w, stu_ratio, longest_stu, prev_text, seg_dur, stu_rows, W, lang,
-                next_text=''):
+                next_text='', single_longest=0.0, recent_text=''):
     """静默/学生间隙 → 活动标签。
 
-    口径：座位回答计入教师授课（全班问答）；上台分享需上台指令或长时间无语音起立；
+    longest_stu: 连续学生发言块时长（间隔<2s 合并）；single_longest: 最长单段。
+    recent_text: 间隙前教师最近一句（讨论/上台指令只看最近一句，避免旧指令残留误判）。
+    口径：座位回答计入教师授课（全班问答）；上台分享需上台指令+长单段或长时间无语音起立；
     小组讨论需讨论任务指令或多人碎语。画面用比例（班级人数/机位无关）。
     """
     ctx = (prev_text + ' ' + next_text).lower()
+    rctx = (recent_text + ' ' + next_text).lower()
     # 随堂测试：练习指令 + 大量伏案（比例优先，绝对数兜底兼容老 vision）
     if (w['write_ratio'] >= 0.35 or w['write'] >= 10) and _hit(ctx, W['TASK'], lang):
         return 4
-    if longest_stu >= 10 and (_hit(ctx, W['STAGE'], lang)
-                              or (stu_ratio <= 0.1 and seg_dur >= 20)):
+    # 小组讨论优先于上台分享：明确讨论指令（最近一句）+ 多人碎语
+    if stu_ratio > 0.35 and (_hit(rctx, W['DISCUSS'], lang)
+                             or (len(stu_rows) >= 6 and longest_stu < 10)):
+        return 3
+    # 上台分享：明确上台指令（最近一句）+ 连续学生语流（呈现常被 VAD 切成多段，用块时长）；
+    # 或无指令但长单段 + 几乎无学生语音的起立特征。
+    # 讨论的多人碎语虽也成块，但其最近指令是 DISCUSS，已在上一分支判为小组讨论。
+    if _hit(rctx, W['STAGE'], lang) and longest_stu >= 10:
+        return 1
+    if single_longest >= 10 and stu_ratio <= 0.1 and seg_dur >= 20:
         return 1
     if (w['hip_shift'] is not None and w['hip_shift'] <= -5
             and stu_ratio <= 0.1 and seg_dur >= 15):
         return 1
-    if stu_ratio > 0.35 and (_hit(ctx, W['DISCUSS'], lang)
-                             or (len(stu_rows) >= 6 and longest_stu < 10)):
-        return 3
     if w['write_ratio'] >= 0.20 or w['write'] >= 4:
         return 2
     if w['handup_ratio'] >= 0.10 or w['handup'] >= 2:
@@ -420,12 +478,28 @@ def build_acts(rows, windows, dur, meta=None):
         stu_rows = [r for r in rows if not r[3] and r[0] < b and r[1] > a]
         stu_speech = sum(min(r[1], b) - max(r[0], a) for r in stu_rows)
         stu_ratio = stu_speech / max(b - a, 1e-6)
-        longest_stu = max((r[1] - r[0] for r in stu_rows), default=0.0)
+        # 连续学生发言块（间隔<2s 合并）：上台呈现常被 VAD 切成多段，
+        # 用单段最长会漏判“上台分享”
+        longest_stu = 0.0
+        blk_a = blk_b = None
+        for r in sorted(stu_rows, key=lambda r: r[0]):
+            ra, rb = max(r[0], a), min(r[1], b)
+            if blk_b is not None and ra - blk_b < 2:
+                blk_b = max(blk_b, rb)
+            else:
+                if blk_b is not None:
+                    longest_stu = max(longest_stu, blk_b - blk_a)
+                blk_a, blk_b = ra, rb
+        if blk_b is not None:
+            longest_stu = max(longest_stu, blk_b - blk_a)
+        single_longest = max((min(r[1], b) - max(r[0], a) for r in stu_rows), default=0.0)
         if k is None:
-            prev_text = ''.join(txt for (ta, tb, txt) in teacher_timeline if tb <= a)[-320:]
+            prev_list = [(ta, tb, txt) for (ta, tb, txt) in teacher_timeline if tb <= a]
+            prev_text = ''.join(txt for (ta, tb, txt) in prev_list)[-320:]
+            recent_text = prev_list[-1][2] if prev_list else ''
             next_text = ''.join(txt for (ta, tb, txt) in teacher_timeline if ta >= b)[:320]
             k = _assign_gap(w, stu_ratio, longest_stu, prev_text, b - a, stu_rows,
-                            W, lang, next_text)
+                            W, lang, next_text, single_longest, recent_text)
         reason = _reason(k, a, b, w, rows, stu_rows, stu_ratio, longest_stu)
         acts.append([round(a, 2), round(b, 2), k, reason])
     return _smooth_acts(acts, dur)
@@ -453,6 +527,7 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
             'n_student': meta.get('n_student'),
             'speaker_unknown': meta.get('speaker_unknown', []),
             'speaker': meta.get('speaker'),
+            'voiceprint_trusted': meta.get('voiceprint_trusted', False),
             'vision': meta.get('vision'),
             'recovered': meta.get('recovered', 0),
         },
