@@ -288,6 +288,58 @@ def test_choral_reading_not_stage():
     print("ok choral_reading")
 
 
+def test_english_real_lesson_phrasing():
+    # 真实英语课话术（2026-12-21 用户上传课例复盘）：旧版英文模式一条
+    # 开始指令都抽不到，听力录音与上台汇报全被判成小组讨论，
+    # 真讨论/双人合作因 ASR 无转写被判其他待核。
+    # 听力任务：录音语音标成学生持续发言，靠 listen 指令先验判自主学习
+    rows = _rows((0, 12, "Today we're going to listen for two news reports. "
+                          "You will fill the blanks in the handout.", True),
+                 (20, 80, "Breaking news. A strong earthquake struck the "
+                          "city this morning and caused severe damage.", False),
+                 (80, 120, "Now the first one, let's check. You please?", True))
+    acts = A.build_acts(rows, windows(120), 120, {"lang": "en", "dual": {}})
+    assert acts_at(acts, 50) == A.SELF, acts
+    assert acts_at(acts, 100) == A.LECTURE, acts
+
+    # “one minute to discuss” + 讨论期间 ASR 无转写（静默）仍判小组讨论
+    rows = _rows((0, 10, "Now I give you one minute to discuss, go!", True),
+                 (75, 110, "Now let's hear from you. Any more advice?", True))
+    acts = A.build_acts(rows, windows(110, write_ratio=0.2), 110,
+                        {"lang": "en", "dual": {}})
+    assert acts_at(acts, 40) == A.DISCUSS, acts
+    assert acts_at(acts, 95) == A.LECTURE, acts
+
+    # “work in pairs”双人合作（长时间静默做任务）判小组讨论而非其他待核
+    rows = _rows((0, 12, "So you will work in pairs to create two reports.", True),
+                 (12, 40, "Reporter A reports the facts, reporter B the strategies.", True),
+                 (280, 310, "Now reporters, welcome back! Showtime now.", True))
+    acts = A.build_acts(rows, windows(310, write_ratio=0.4), 310,
+                        {"lang": "en", "dual": {}})
+    assert acts_at(acts, 150) == A.DISCUSS, acts
+
+    # “come here / showtime”上台汇报：学生发言被 ASR 切成碎段也不能判讨论
+    rows = _rows((0, 10, "Showtime now. Who wants to go first? Come here please.", True))
+    t = 12
+    for _ in range(16):
+        rows.append([t, t + 4, "Breaking news, a wildfire happened.", False, -1, -1])
+        t += 6
+    rows.append([120, 150, "Thank you reporters. You can come back.", True, -1, -1])
+    acts = A.build_acts(rows, windows(150), 150, {"lang": "en", "dual": {}})
+    assert acts_at(acts, 60) == A.STAGE, acts
+
+    # “check in groups”短讨论能检出，且先验不拖尾到后面的问答
+    rows = _rows((0, 8, "Alright, you have 30 seconds to check in groups.", True),
+                 (35, 90, "Now class, how about the first one? This boy?", True),
+                 (90, 100, "We recovered lakes from farmland.", False),
+                 (100, 140, "That's right. And the second one?", True))
+    acts = A.build_acts(rows, windows(140, write_ratio=0.2), 140,
+                        {"lang": "en", "dual": {}})
+    assert acts_at(acts, 20) == A.DISCUSS, acts
+    assert acts_at(acts, 120) == A.LECTURE, acts
+    print("ok english_real_lesson")
+
+
 if __name__ == "__main__":
     test_self_vs_test()
     test_discussion_with_teacher_interjection()
@@ -303,4 +355,5 @@ if __name__ == "__main__":
     test_weak_mention_not_hijack()
     test_real_phrasing_and_asr_typos()
     test_choral_reading_not_stage()
+    test_english_real_lesson_phrasing()
     print("ALL PASS")

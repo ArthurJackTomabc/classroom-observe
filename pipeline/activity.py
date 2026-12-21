@@ -82,16 +82,25 @@ _EN_PATTERNS = {
     ],
     SELF: [
         (r'\b(on your own|by yourselves|independently|self[- ]study)\b', 1.4),
+        # 听力任务：录音语音会被声纹标成“学生持续发言”，必须靠指令先验
+        # 压过上台/讨论的语音证据，否则听力段必被误判
+        (r"\b(going to|let'?s|please|now|ready to|time to)\b.{0,24}\blisten\b|\blisten (to|for|carefully)\b", 1.3),
+        (r'\bfill (in )?(the )?blanks?\b|\bgo through the (pictures|questions|sentences|text)\b', 1.2),
         (r'\bread\b.{0,20}\b(page|text|passage|book)\b|\bthink (about it )?on your own\b', 1.2),
+        (r'\byou have \d+ (seconds|minutes) to (read|look|go through|finish|complete)\b', 1.1),
         (r'\b(work on|complete|do)\b.{0,16}\b(exercise|practice|problem)', 0.8),
     ],
     DISCUSS: [
-        (r'\b(group work|work in groups|in your groups|pair work)\b', 1.5),
+        (r'\b(group work|work in (groups|pairs)|in your groups|pair work|pair up)\b', 1.5),
         (r'\bdiscuss\b.{0,24}\b(partner|group|each other)\b|\btalk (to|with) your partner\b', 1.5),
-        (r'\bdiscuss (this|it|the question)\b', 1.2),
+        (r'\b(check|talk|discuss|work) in (groups|pairs)\b|\bin pairs\b.{0,20}\b(create|make|discuss|work|talk)\b', 1.4),
+        (r'\b(minute|minutes|seconds) to discuss\b|\bgive you\b.{0,24}\bto discuss\b', 1.4),
+        (r'\bdiscuss (this|it|the question)\b|\bturn to your partner\b', 1.2),
     ],
     STAGE: [
         (r'\bcome (up )?to the front\b|\bcome up and (show|present|write|explain)\b', 1.5),
+        (r'\bcome here\b|\bstand here\b|\bshow ?time\b|\bface the (audience|class|classmates)\b', 1.5),
+        (r'\bwho wants to go first\b|\bnext (pair|group)\b.{0,16}\b(come|please|go)\b', 1.3),
         (r'\b(on|at) the (black)?board\b.{0,16}\b(write|show|explain)\b|\bpresent (your|to the class)\b', 1.3),
         (r'\bshow us\b.{0,20}\b(how|your)\b|\bshare with the class\b', 1.1),
     ],
@@ -103,7 +112,11 @@ _ZH_END = (r'时间到|停笔|交卷|收上来|讨论结束|先停(一下)?|停�
            r'谁来说说|哪个小组(代表)?(来|说)')
 # 只结束特定活动的结束语（请坐只结束上台，不能清掉讨论/测试先验）
 _ZH_END_ACT = {STAGE: r'请坐|回(到)?座位|回到位置上'}
-_EN_END = r"\btime'?s up\b|\bstop (writing|discussing|talking)\b|\bpencils down\b|\beyes (on me|up here)\b|\bback to your seats\b|\bsit down\b"
+_EN_END = (r"\btime'?s up\b|\bstop (writing|discussing|talking)\b|\bpencils down\b|"
+           r"\beyes (on me|up here)\b|\blet'?s check\b|\blet'?s hear from you\b|"
+           r"\bwelcome back\b")
+# 英语课学生常起立座位回答，“sit down”只结束上台，不能清讨论/听力先验
+_EN_END_ACT = {STAGE: r'\bsit down\b|\bback to your seats\b|\byou can come back\b'}
 _END_PAT = {'zh': _ZH_END, 'en': _EN_END}
 
 # 将来时/假设/讲规则语境：命中且无“现在开始”类即时标记时，不构成活动指令
@@ -276,8 +289,8 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
         # 结束事件：通用结束清全部先验，特定结束只清对应活动；
         # 同句后面紧跟新活动指令时不单独记结束（新指令会覆盖旧状态）
         end_specs = [(None, _END_PAT[lang])]
-        if lang == 'zh':
-            end_specs += [(act, pat) for act, pat in _ZH_END_ACT.items()]
+        end_specs += [(act, pat) for act, pat in
+                      (_ZH_END_ACT if lang == 'zh' else _EN_END_ACT).items()]
         for end_act, end_pat in end_specs:
             end_m = re.search(end_pat, probe, re.I)
             if not end_m:
@@ -478,7 +491,8 @@ def _instruction_priors(events, t):
         start_at = e['queued_from'] if e['queued_from'] else e['end']
         if start_at > t:
             continue
-        ttl = e['expected'] or _DEFAULT_TTL.get(e['act'], 360)
+        _floor = {SELF: 90, DISCUSS: 45, STAGE: 60, TEST: 120}.get(e['act'], 60)
+        ttl = max(e['expected'] or _DEFAULT_TTL.get(e['act'], 360), _floor)
         if active and start_at < active[3] and e['act'] != active[0]:
             age = start_at - active[2]
             # 弱提及不劫持：新指令弱于现状态且现活动还没接近预计时长
@@ -524,7 +538,7 @@ def _emission(f, priors):
         SELF: -0.4 + 2.2 * f['write_ratio'] + 1.0 * f['silence']
               - 1.8 * f['student_ratio'] - 1.2 * f['teacher_ratio'],
         DISCUSS: -0.9 + 1.7 * frag + 1.5 * f['student_ratio']
-                 - 3.5 * max(0.0, f['student_ratio'] - 0.55)
+                 - 5.0 * max(0.0, f['student_ratio'] - 0.5)
                  - 2.6 * f['teacher_ratio'] - 0.6 * alternation
                  - 0.8 * f['write_ratio'],
         TEST: -1.0 + 2.4 * f['write_ratio'] + 1.3 * f['silence']
