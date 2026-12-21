@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run_all
-from pipeline import asr, dual_asr, extract, fuse, speaker, vision
+from pipeline import asr, dual_asr, extract, fuse, sense_asr, speaker, vision
 import build_report
 
 
@@ -43,6 +43,8 @@ def test_pipeline_cache():
              patch.object(run_all, 'REPORTS', str(root / 'reports')), \
              patch.object(run_all, '_duration', return_value=2), \
              patch.object(extract, 'extract_audio'), patch.object(extract, 'extract_frames', side_effect=frames), \
+             patch.object(sense_asr, 'transcribe',
+                          side_effect=RuntimeError('SenseVoice 模型缺失')), \
              patch.object(asr, 'transcribe', side_effect=transcribe), \
              patch.object(asr, 'recover_gaps_whisper', side_effect=en_recover), \
              patch.object(dual_asr, 'recover_gaps', side_effect=zh_recover), \

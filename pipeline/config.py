@@ -2,6 +2,9 @@
 """集中配置：全部可用环境变量覆盖（方便按学校机型/课型调参）。
 
 环境变量（默认值）：
+  CLASSROOM_ZH_ASR          中文主引擎 sensevoice / whisper（默认 sensevoice，失败自动回退 whisper）
+  CLASSROOM_SENSEVOICE_DIR  SenseVoiceSmall 模型目录（默认 models/sherpa-onnx-sense-voice-...-int8-2024-07-17）
+  CLASSROOM_SENSEVOICE_DOWNLOAD 1=模型缺失时自动下载约163MB（默认 1，离线部署设 0 并预置模型）
   CLASSROOM_WHISPER_MODEL   faster-whisper 模型名或本地目录（默认 medium）
   CLASSROOM_WHISPER_DEVICE  cuda / cpu（默认 cuda，失败自动回退 cpu）
   CLASSROOM_WHISPER_COMPUTE int8_float16 / float16 / int8（默认 int8_float16）
@@ -40,6 +43,15 @@ def _env_float(name, default):
 
 
 # ---- ASR ----
+# 中文主引擎：sensevoice（阿里 SenseVoiceSmall，中文 CER 远低于 Whisper）；
+# 英文课与回退仍用 faster-whisper。设 CLASSROOM_ZH_ASR=whisper 可切回旧行为。
+ZH_ASR = _env("CLASSROOM_ZH_ASR", "sensevoice").lower()
+SENSEVOICE_DIR = _env(
+    "CLASSROOM_SENSEVOICE_DIR",
+    os.path.join(MODELS, "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"),
+)
+SENSEVOICE_DOWNLOAD = _env("CLASSROOM_SENSEVOICE_DOWNLOAD", "1") == "1"
+SENSEVOICE_THREADS = _env_int("CLASSROOM_SENSEVOICE_THREADS", 4)
 WHISPER_MODEL = _env("CLASSROOM_WHISPER_MODEL", "medium")
 WHISPER_DEVICE = _env("CLASSROOM_WHISPER_DEVICE", "cuda")
 WHISPER_COMPUTE = _env("CLASSROOM_WHISPER_COMPUTE", "int8_float16")

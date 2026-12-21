@@ -70,7 +70,7 @@ def run(video_path, attach_media=True, progress=None):
     """progress: 可选回调 progress({'stage': 阶段名, 'pct': 0~100})。返回报告 id。"""
     sys.stdout.reconfigure(encoding="utf-8")
     t0 = time.time()
-    from pipeline import extract, asr, speaker, vision, fuse, dual_asr
+    from pipeline import extract, asr, speaker, vision, fuse, dual_asr, sense_asr
     from pipeline import config as C
     from build_report import build
 
@@ -109,17 +109,35 @@ def run(video_path, attach_media=True, progress=None):
     print(f"[run] 音轨完成, {time.time() - t:.0f}s")
     p1(0.5)
 
-    # 2. ASR（faster-whisper 自动语言检测，带缓存；用统一 16k wav，与声纹/VAD 同源）
+    # 2. ASR（带缓存；用统一 16k wav，与声纹/VAD 同源）
+    #    中文课 SenseVoiceSmall 主转写（中文 CER 远低于 Whisper），英文课与
+    #    SenseVoice 不可用时用 faster-whisper。ASR 缓存键独立于画面缓存键：
+    #    换中文引擎只失效转写/双引擎缓存，不连带抽帧与画面识别重跑。
+    asr_engine = "whisper"
+    asr_key = hashlib.sha256(
+        (cache_key + C.ZH_ASR + os.path.basename(C.SENSEVOICE_DIR)).encode()
+    ).hexdigest()
     lang = None
-    if _cache_ok(asr_json, cache_key):
+    if _cache_ok(asr_json, asr_key):
         cached_asr = _json_load(asr_json)
         segs, lang = cached_asr["segments"], cached_asr["lang"]
-        print(f"[run] ASR 缓存 {len(segs)} 段")
+        asr_engine = cached_asr.get("engine", "whisper")
+        print(f"[run] ASR 缓存 {len(segs)} 段（{asr_engine}）")
     else:
-        segs = asr.transcribe(wav, asr_json, progress=stage('语音转写', 8, 47))
-        lang = getattr(segs, "lang", None)
-        _json_dump({"segments": segs, "lang": lang}, asr_json)
-        _cache_mark(asr_json, cache_key)
+        segs = None
+        if C.ZH_ASR == "sensevoice":
+            try:
+                got = sense_asr.transcribe(wav, progress=stage('语音转写', 8, 47))
+                if got.lang == "zh" and got:
+                    segs, lang, asr_engine = got, "zh", "sensevoice"
+            except Exception as e:
+                print(f"[run] SenseVoice 不可用（{e}），回退 Whisper 主转写")
+        if segs is None:
+            segs = asr.transcribe(wav, asr_json, progress=stage('语音转写', 8, 47))
+            lang = getattr(segs, "lang", None)
+            asr_engine = "whisper"
+        _json_dump({"segments": segs, "lang": lang, "engine": asr_engine}, asr_json)
+        _cache_mark(asr_json, asr_key)
     if lang is None:
         lang = fuse.detect_lang(segs)
 
@@ -144,16 +162,17 @@ def run(video_path, attach_media=True, progress=None):
     clusters, _teacher, spk_info = speaker.assign_speakers_ex(wav, segs)
     stage('声纹聚类', 55, 5)(1)
     if lang == "zh":
-        if not _cache_ok(dual_json, cache_key) and os.path.exists(dual_json):
+        if not _cache_ok(dual_json, asr_key) and os.path.exists(dual_json):
             os.remove(dual_json)
         dual = dual_asr.transcribe_segments(wav, segs, dual_json,
                                             progress=stage('二次转写', 60, 8))
-        _cache_mark(dual_json, cache_key)
+        _cache_mark(dual_json, asr_key)
     else:
         dual = None
     rows, meta = fuse.tag_rows(segs, clusters, dual, lang=lang, speaker_info=spk_info)
     meta['speaker'] = spk_info
     meta['recovered'] = recovered
+    meta['asr_engine'] = asr_engine
     print(f"[run] rows {len(rows)} 段, 教师 {sum(1 for r in rows if r[3])}, "
           f"语言 {meta['lang']}, 双引擎一致率 {meta['agree']}")
 

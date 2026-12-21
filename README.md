@@ -18,7 +18,8 @@ python server.py
 
 ## 模型准备
 
-- **主转写**：faster-whisper。自动挑选本地模型，优先 `models/faster-whisper-turbo-int8/`（large-v3-turbo 的 int8 CTranslate2 量化，约 820MB，≤1GB，中文数学术语识别显著优于 small），其次 `models/faster-whisper-small/`；都没有时按 `CLASSROOM_WHISPER_MODEL`（默认 medium）联网下载。也可设置 `CLASSROOM_WHISPER_MODEL` 为本地完整 CTranslate2 模型目录或 faster-whisper 支持的模型名。离线部署请提前准备完整模型文件，而非仅 model.bin。
+- **中文主转写**：阿里 SenseVoiceSmall（sherpa-onnx int8，模型约 228MB，中文 CER 远低于 Whisper、CPU 约 17 倍实时）。首次分析中文课时自动下载到 `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/`（约 163MB）；离线部署请预先下载解压并设 `CLASSROOM_SENSEVOICE_DOWNLOAD=0`。模型不可用时自动回退 Whisper；`CLASSROOM_ZH_ASR=whisper` 可切回旧行为。
+- **英文主转写/回退**：faster-whisper。自动挑选本地模型，优先 `models/faster-whisper-turbo-int8/`（large-v3-turbo 的 int8 CTranslate2 量化，约 820MB，≤1GB，中文数学术语识别显著优于 small），其次 `models/faster-whisper-small/`；都没有时按 `CLASSROOM_WHISPER_MODEL`（默认 medium）联网下载。也可设置 `CLASSROOM_WHISPER_MODEL` 为本地完整 CTranslate2 模型目录或 faster-whisper 支持的模型名。离线部署请提前准备完整模型文件，而非仅 model.bin。
 - **中文辅助转写**：下载并解压 [sherpa-onnx Paraformer-zh small](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2) 到 `models/sherpa-onnx-paraformer-zh-small-2024-03-09/`，包含 `model.int8.onnx` 和 `tokens.txt`。英文课不使用这个中文引擎。
 - **姿态**：将 YOLO11n-pose ONNX 放在 `models/weights/yolo11n-pose.onnx`。如需从 [YOLO11n-pose 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-pose.pt) 导出，安装 `ultralytics`，运行 `yolo export model=models/weights/yolo11n-pose.pt format=onnx imgsz=960`。权重和导出尺寸应与配置一致。
 - **声纹**：下载 [CAM++ 声纹模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx)（约 28MB）到 `models/3dspeaker_speech_campplus_sv_zh_en_16k_common.onnx`，或经 `CLASSROOM_CAMPP_MODEL` 指定路径。优先走 sherpa-onnx 官方 `SpeakerEmbeddingExtractor`（内置匹配的 fbank+CMN 预处理）；缺失/失败回退裸 ONNX，再回退 log-mel（效果有限）。
@@ -52,7 +53,7 @@ python server.py
 
 - **语言自动检测**：转写前对全片音频预检语言（不再只看前 30s），检出英语后自动注入英文课堂热词（quadratic function、parabola、vertex 等）并锁定英语解码；也可在代码调用 `asr.transcribe(..., language='en')` 强制。
 - **分段方式**：按 VAD 语音区间逐段转写（一段=一次连续发声），师生切换处自然切开，时间戳不重叠、不丢字；该逻辑中英文通用，避免 whisper 把多人发言并成跨说话人大段导致声纹误归。
-- **漏段补回**：中文课用 Paraformer 第二引擎补段；英语课没有中文引擎可用，改由 whisper 主引擎对 VAD 缺口逐段补转写（`asr.recover_gaps_whisper`），不再直接跳过。
+- **漏段补回**：中文课用 Paraformer 第二引擎补段并做交叉验证；英语课改由 whisper 主引擎对 VAD 缺口逐段补转写（`asr.recover_gaps_whisper`），不再直接跳过。
 - **师生判定**：CAM++ 声纹为中英双语模型（zh_en），英语课同样适用；二分类与时间平滑逻辑语言无关。
 - **提问与用语**：英文词表按词边界匹配，疑问词覆盖 what/why/how/can you/do you 等（丢问号也能判提问），探究式含 explain/compare/justify/what if 等；活动判定（小组讨论/上台分享/随堂测试）使用英文指令词表。
 - **报告**：页面元信息自动显示"英语课"；英语课无双引擎一致率（无第二引擎），显示为空属正常。
