@@ -83,5 +83,19 @@ def test_analyze_mock_model():
         assert json.loads((Path(tmp) / 'result.json').read_text())['behavior_events']
 
 
+def test_write_pose_two_tier():
+    # 坐标系：肩 y=30、髋 y=70，scale=40；腕桌面带 y∈(38,70)
+    def make(nose_y, lw_y, rw_y):
+        p = pose()
+        p[0] = [40, nose_y, 0.9]
+        p[9] = [30, lw_y, 0.9]
+        p[10] = [50, rw_y, 0.9]
+        return vision._person_flags(p)[1]
+    assert make(42, 55, 20) == 1   # 明显低头(0.3)+一腕桌面
+    assert make(36, 55, 55) == 1   # 轻微低头(0.15)+双腕桌面
+    assert make(36, 55, 20) == 0   # 轻微低头+一腕：证据不足
+    assert make(28, 55, 55) == 0   # 抬头听讲不算伏案
+
+
 if __name__ == '__main__':
-    test_pose_candidates(); test_intervals(); test_analyze_mock_model(); print('ALL PASS')
+    test_pose_candidates(); test_write_pose_two_tier(); test_intervals(); test_analyze_mock_model(); print('ALL PASS')

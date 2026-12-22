@@ -272,7 +272,8 @@ def _rescue_teacher(rows, lang, dual, trust_voiceprint=False):
             continue
         _, t2 = _dual_texts(rows, dual, i)
         if t2:
-            sims.append(difflib.SequenceMatcher(None, r[2], t2).ratio())
+            strip = lambda x: re.sub(r'[\s，。！？；：、,.!?;:]', '', x)
+            sims.append(difflib.SequenceMatcher(None, strip(r[2]), strip(t2)).ratio())
     return round(sum(sims) / len(sims), 3) if sims else None
 
 

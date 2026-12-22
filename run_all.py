@@ -200,17 +200,19 @@ def run(video_path, attach_media=True, progress=None):
           f"语言 {meta['lang']}, 双引擎一致率 {meta['agree']}")
 
     # 5. 画面识别（抽帧 → 每 2s 窗口）
-    if not _cache_ok(frames_dir, cache_key):
+    # 画面逻辑版本独立进键：改姿态判定只失效画面缓存，不连带 ASR/抽帧逻辑之外
+    vis_key = hashlib.sha256((cache_key + 'vision-v4-write2tier').encode()).hexdigest()
+    if not _cache_ok(frames_dir, vis_key):
         import shutil
         shutil.rmtree(frames_dir, ignore_errors=True)
         extract.extract_frames(video_path, frames_dir, fps=C.FRAME_FPS)
-        _cache_mark(frames_dir, cache_key)
-    if _cache_ok(vis_json, cache_key):
+        _cache_mark(frames_dir, vis_key)
+    if _cache_ok(vis_json, vis_key):
         vis = _json_load(vis_json)
         print(f"[run] 画面指标使用缓存 {len(vis['windows'])} 窗口")
     else:
         vis = vision.analyze(frames_dir, dur, vis_json, progress=stage('画面识别', 68, 27))
-        _cache_mark(vis_json, cache_key)
+        _cache_mark(vis_json, vis_key)
     windows = vis["windows"]
     meta['vision'] = {"model": vis.get("model"), "imgsz": vis.get("imgsz"),
                       "ep": vis.get("ep"), "windows": len(windows),

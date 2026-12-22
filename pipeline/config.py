@@ -10,7 +10,7 @@
   CLASSROOM_WHISPER_COMPUTE int8_float16 / float16 / int8（默认 int8_float16）
   CLASSROOM_YOLO_MODEL      yolo11n-pose / yolo11s-pose（默认 yolo11n-pose）
   CLASSROOM_YOLO_IMGSZ      画面推理边长（默认 960，远景课堂建议 1280）
-  CLASSROOM_YOLO_CONF       检测置信度（默认 0.3）
+  CLASSROOM_YOLO_CONF       检测置信度（默认 0.25，远景课堂漏检多时可再降）
   CLASSROOM_FRAME_FPS       抽帧帧率（默认 1）
   CLASSROOM_ENHANCE         1=抽轨时开轻量降噪+高通（默认 0）
   CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 4）
@@ -60,7 +60,7 @@ WHISPER_BEAM = _env_int("CLASSROOM_WHISPER_BEAM", 5)
 # ---- 画面 ----
 YOLO_MODEL = _env("CLASSROOM_YOLO_MODEL", "yolo11n-pose")
 YOLO_IMGSZ = _env_int("CLASSROOM_YOLO_IMGSZ", 960)
-YOLO_CONF = _env_float("CLASSROOM_YOLO_CONF", 0.3)
+YOLO_CONF = _env_float("CLASSROOM_YOLO_CONF", 0.25)
 FRAME_FPS = _env_int("CLASSROOM_FRAME_FPS", 1)
 # 讲台区 y 边界（画面高度比例）；<0 表示由 vision 按帧自动估计，0.3 表示上 30% 为讲台区
 TEACHER_ZONE_Y = _env_float("CLASSROOM_TEACHER_ZONE", -1.0)

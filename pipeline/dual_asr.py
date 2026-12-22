@@ -39,7 +39,7 @@ def _decode_ranges(rec, y, ranges):
     """ranges: [(a, b), ...] → [{a, b, text}]（批量 decode）。"""
     streams = []
     for i, (a, b) in enumerate(ranges):
-        i0, i1 = max(int((a - 0.25) * 16000), 0), min(int((b + 0.25) * 16000), len(y))
+        i0, i1 = max(int((a - 0.12) * 16000), 0), min(int((b + 0.12) * 16000), len(y))
         if i1 - i0 < 1600:
             continue
         s = rec.create_stream()
@@ -61,7 +61,7 @@ def transcribe_segments(wav_path, segs, out_json, progress=None):
     t0 = time.time()
     streams = []
     for i, (a, b, _t) in enumerate(segs):
-        i0, i1 = max(int((a - 0.25) * 16000), 0), min(int((b + 0.25) * 16000), len(y))
+        i0, i1 = max(int((a - 0.12) * 16000), 0), min(int((b + 0.12) * 16000), len(y))
         if i1 - i0 < 1600:
             out.append({"a": a, "b": b, "text": ""})
             continue

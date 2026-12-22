@@ -366,6 +366,22 @@ def test_boundary_snapping():
     assert abs(disc[0][0] - 23) <= 1.0, acts
 
 
+def test_more_instruction_phrasing():
+    cases = [
+        ("下面听写生词，准备好听写本。", A.TEST),
+        ("给大家两分钟背诵这段课文。", A.SELF),
+        ("我们分小组做实验，记录数据。", A.DISCUSS),
+        ("接下来角色扮演课文对话。", A.DISCUSS),
+    ]
+    for text, act in cases:
+        rows = [[0, 6, text, True], [6, 120, "嗯。", False]]
+        events = A.extract_instruction_events(rows, {}, 'zh')
+        starts = [e for e in events if e['kind'] == 'start']
+        assert starts and starts[0]['act'] == act, (text, events)
+    assert A._parse_duration("讨论半分钟", 'zh') == 30
+    assert A._parse_duration("给你们一分半", 'zh') == 90
+
+
 if __name__ == "__main__":
     test_self_vs_test()
     test_discussion_with_teacher_interjection()
@@ -384,4 +400,5 @@ if __name__ == "__main__":
     test_english_real_lesson_phrasing()
     test_student_labeled_strong_instruction_rescue()
     test_boundary_snapping()
+    test_more_instruction_phrasing()
     print("ALL PASS")

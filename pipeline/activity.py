@@ -47,6 +47,7 @@ _ZH_PATTERNS = {
         (r'限时.{0,6}(分钟|分)', 1.2),
         (r'(安静地?|不要说话).{0,10}(做|答题|完成)', 1.1),
         (r'(自己|先)(测一下|测试一下|检测一下)|测一下大家|检测一下大家', 1.1),
+        (r'听写|默写(一下|生词|单词)?', 1.3),
     ],
     SELF: [
         (r'自主学习|自助学习|自学(一下)?|自己先(看|想|思考|读|做|完成|整理)', 1.5),
@@ -57,6 +58,7 @@ _ZH_PATTERNS = {
         (r'(大家|自己|独立).{0,6}完成|完成(下面的|这几道)练习|做一做|动手做|算一算|先做第|做第.{0,4}题|练习题', 0.8),
         (r'自己(改正|订正|检查|改一下)|给大家.{0,6}分钟.{0,8}(整理|消化|思考|看|做)', 1.3),
         (r'给(大家|你们|你).{0,4}时间(做|思考|完成|看)', 1.0),
+        (r'背诵|背一背|画图|作图|画一画', 1.1),
     ],
     DISCUSS: [
         (r'小组(讨论|探讨|交流|合作|讨伦)|分组(讨论|合作|完成)|四人小组|四个人一组|几个人一组|小组内', 1.5),
@@ -64,6 +66,7 @@ _ZH_PATTERNS = {
         (r'(互相|相互)(说一说|交流|讨论|商量)|讨论一下|交流一下|商量一下', 1.3),
         (r'(现在|可以|开始)讨论|讨论吧', 1.3),
         (r'两个人(说|交流|讨论)|和(你的)?同桌|跟(你的)?同桌|旁边(的)?同学(交流|讨论|说)', 1.1),
+        (r'辩论|角色扮演|(分小组|分组|小组).{0,4}(实验|操作)|合作(完成|探究|实验)', 1.2),
     ],
     STAGE: [
         (r'上台(讲|分享|展示|来)?|到(前面|讲台).{0,6}(讲|分享|展示|写)', 1.5),
@@ -79,6 +82,7 @@ _EN_PATTERNS = {
         (r'\b(quiz|test|exam)\b.{0,20}\b(start|begin|now)\b|\bstart\b.{0,12}\b(quiz|test|exam)\b', 1.5),
         (r'\bno (talking|discussing|discussion)\b|\bwork (silently|independently) on (the )?(quiz|test)\b', 1.4),
         (r'\byou have \d+ minutes\b.{0,30}\b(finish|complete|answer)\b', 1.2),
+        (r'\bdictation\b|\bspelling test\b', 1.3),
     ],
     SELF: [
         (r'\b(on your own|by yourselves|independently|self[- ]study)\b', 1.4),
@@ -89,6 +93,7 @@ _EN_PATTERNS = {
         (r'\bread\b.{0,20}\b(page|text|passage|book)\b|\bthink (about it )?on your own\b', 1.2),
         (r'\byou have \d+ (seconds|minutes) to (read|look|go through|finish|complete)\b', 1.1),
         (r'\b(work on|complete|do)\b.{0,16}\b(exercise|practice|problem)', 0.8),
+        (r'\bread (aloud )?(together|after me)\b|\bdraw\b.{0,16}\b(picture|graph|diagram)\b', 1.1),
     ],
     DISCUSS: [
         (r'\b(group work|work in (groups|pairs)|in your groups|pair work|pair up)\b', 1.5),
@@ -96,6 +101,7 @@ _EN_PATTERNS = {
         (r'\b(check|talk|discuss|work) in (groups|pairs)\b|\bin pairs\b.{0,20}\b(create|make|discuss|work|talk)\b', 1.4),
         (r'\b(minute|minutes|seconds) to discuss\b|\bgive you\b.{0,24}\bto discuss\b', 1.4),
         (r'\bdiscuss (this|it|the question)\b|\bturn to your partner\b', 1.2),
+        (r'\b(role[- ]?play|debate)\b|\bdo the experiment in (groups|pairs)\b', 1.2),
     ],
     STAGE: [
         (r'\bcome (up )?to the front\b|\bcome up and (show|present|write|explain)\b', 1.5),
@@ -146,6 +152,10 @@ def _parse_duration(text, lang):
         if re.search(r'\ba few minutes\b', text.lower()):
             return 180.0
         return None
+    if '一分半' in text:
+        return 90.0
+    if '半分钟' in text:
+        return 30.0
     m = re.search(r'(\d+(?:\.\d+)?)\s*(分钟|分|秒)', text)
     if m:
         v = float(m.group(1))
@@ -555,7 +565,7 @@ def _emission(f, priors):
                  - 0.8 * f['write_ratio'],
         TEST: -1.0 + 2.4 * f['write_ratio'] + 1.3 * f['silence']
               - 2.4 * f['student_ratio'] - 1.0 * f['teacher_ratio'],
-        OTHER: -1.3 + 1.7 * f['silence'] * (1.0 - f['write_ratio'])
+        OTHER: -1.3 + 2.2 * f['silence'] * (1.0 - f['write_ratio'])
                + (0.9 if f['cut'] < 0.5 else 0.0)
                - 1.5 * f['teacher_ratio'] - 1.5 * f['student_ratio'],
     }

@@ -161,7 +161,19 @@ def _embed_all(wav_path, segs):
             seg = y[max(0, int(a * SR)):max(0, int(b * SR))]
             if seg.size < int(0.5 * SR) or float(np.sqrt(np.mean(seg * seg) + 1e-12)) < 0.005:
                 continue
-            f = _campp_embed((ex, sess), seg) if campp else _logmel_feature(seg)
+            if campp and seg.size > 12 * SR:
+                # 长段单嵌入易被段内轮替/噪声污染：两半分别嵌入取平均
+                half = seg.size // 2
+                e1 = _campp_embed((ex, sess), seg[:half])
+                e2 = _campp_embed((ex, sess), seg[half:])
+                if e1 is not None and e2 is not None:
+                    f = e1 + e2
+                    n = float(np.linalg.norm(f))
+                    f = f / n if n > 1e-9 else None
+                else:
+                    f = e1 if e1 is not None else e2
+            else:
+                f = _campp_embed((ex, sess), seg) if campp else _logmel_feature(seg)
             if f is None and campp:
                 # Mixing embedding spaces makes clustering invalid (and can crash stack).
                 return None, []
@@ -265,7 +277,10 @@ def assign_speakers_ex(wav_path, segs, n_clusters=2):
     centers = km.cluster_centers_
     sep = float(np.linalg.norm(centers[0] - centers[1])) + 1e-9
     rel = margin / sep
-    unsure = rel < 0.12
+    # 簇分离度弱（sep 小，近独白课被硬拆两簇）时提高待核门槛，
+    # 宁可标待核也不把教师独白一半标成学生
+    unsure_thr = 0.12 if sep >= 0.6 else 0.25
+    unsure = rel < unsure_thr
     # 时间平滑（只对确定段）：孤立翻转回归邻域多数派
     labels = _smooth_labels(segs, valid, labels)
     dur = {}
@@ -329,7 +344,8 @@ def assign_speakers_ex(wav_path, segs, n_clusters=2):
           f"耗时 {time.time() - t0:.1f}s")
     return clusters, 0, {"backend": backend, "valid": len(valid),
                          "teacher_ratio": round(teacher_ratio, 3),
-                         "unsure": int(unsure.sum()), "dur": dur}
+                         "unsure": int(unsure.sum()), "dur": dur,
+                         "cluster_sep": round(sep, 3)}
 
 
 def assign_speakers(wav_path, segs, n_clusters=2):

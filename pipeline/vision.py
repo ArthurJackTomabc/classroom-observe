@@ -171,12 +171,16 @@ def _person_flags(k):
         no_corroboration = nose[2] <= .3 and e[2] <= .3
         return above_head or elbow_up or no_corroboration
     raised = _raised(l_w, l_sh, l_e) or _raised(r_w, r_sh, r_e)
-    # 伏案：鼻明显低于肩线（0.25 倍尺度）+ 腕在肩髋之间（桌面高度带）
-    head_down = nose[2] > .3 and l_sh[2] > .3 and nose[1] > l_sh[1] + 0.25 * scale
+    # 伏案：低头 + 腕在桌面高度带。远景学生关键点噪声大，单一硬阈值
+    # 会让 write_ratio 常年为 0（真实英语课实测）；改为两档证据：
+    # 明显低头（0.22）+ 任一腕在桌面带，或轻微低头（0.12）+ 双腕都在桌面带。
     def _wrist_desk(w):
         return (w[2] > .3 and l_sh[2] > .3 and hip[2] > .3
                 and l_sh[1] + 0.2 * scale < w[1] < hip[1])
-    write_pose = head_down and (_wrist_desk(l_w) or _wrist_desk(r_w))
+    head_drop = (nose[1] - l_sh[1]) / scale if (nose[2] > .3 and l_sh[2] > .3) else -1
+    desk_l, desk_r = _wrist_desk(l_w), _wrist_desk(r_w)
+    write_pose = ((head_drop > 0.22 and (desk_l or desk_r))
+                  or (head_drop > 0.12 and desk_l and desk_r))
     stand, visible = _standing_candidate(k)
     hip_y = float(hip[1]) if hip[2] > .3 else None
     head_y = float(nose[1]) if nose[2] > .3 else (float(min(l_sh[1], r_sh[1]))
