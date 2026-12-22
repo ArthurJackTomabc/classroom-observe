@@ -8,7 +8,11 @@ FF = imageio_ffmpeg.get_ffmpeg_exe()
 
 
 def _run(args):
-    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    r = subprocess.run(args, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        tail = (r.stderr or '').strip().splitlines()[-3:]
+        raise RuntimeError('ffmpeg 失败: ' + ' | '.join(tail))
 
 
 def extract_audio(video_path, wav_path, sr=16000, enhance=False):
@@ -23,7 +27,7 @@ def extract_audio(video_path, wav_path, sr=16000, enhance=False):
     if enhance:
         args += ["-af", "highpass=f=80,afftdn=nf=-25"]
     args += [wav_path]
-    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _run(args)
     return wav_path
 
 
@@ -32,11 +36,8 @@ def extract_frames(video_path, out_dir, fps=1):
     from pipeline import config as C
     os.makedirs(out_dir, exist_ok=True)
     width = max(960, C.YOLO_IMGSZ)
-    subprocess.run(
-        [FF, "-hide_banner", "-y", "-i", video_path,
-         "-vf", f"fps={fps},scale={width}:-2", "-q:v", "5",
-         os.path.join(out_dir, "f%06d.jpg")],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    _run([FF, "-hide_banner", "-y", "-i", video_path,
+          "-vf", f"fps={fps},scale={width}:-2", "-q:v", "5",
+          os.path.join(out_dir, "f%06d.jpg")])
     frames = sorted(f for f in os.listdir(out_dir) if f.endswith(".jpg"))
     return [os.path.join(out_dir, f) for f in frames]

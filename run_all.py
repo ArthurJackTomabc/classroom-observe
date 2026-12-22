@@ -30,8 +30,8 @@ def _json_load(p):
 
 
 def _json_dump(obj, p):
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False)
+    from pipeline.io_utils import atomic_write_json
+    atomic_write_json(p, obj)
 
 
 def _duration(video_path):
@@ -62,8 +62,8 @@ def _cache_ok(path, version):
 
 
 def _cache_mark(path, version):
-    with open(path + ".ver", "w", encoding="utf-8") as f:
-        f.write(str(version))
+    from pipeline.io_utils import atomic_write_text
+    atomic_write_text(path + ".ver", str(version))
 
 
 def run(video_path, attach_media=True, progress=None):
@@ -107,6 +107,16 @@ def run(video_path, attach_media=True, progress=None):
     t = time.time()
     extract.extract_audio(video_path, wav, enhance=C.ENHANCE)
     print(f"[run] 音轨完成, {time.time() - t:.0f}s")
+    # 空/静音音频短路：无声轨或全静音时明确报错，不空跑 ASR/声纹/画面
+    # 产出一份“成功”的空报告
+    from pipeline.vad import read_wav as _read_wav
+    import numpy as _np
+    _y = _read_wav(wav)
+    _rms = float(_np.sqrt(_np.mean(_y * _y))) if _y.size else 0.0
+    if _y.size < 16000 or _rms < 1e-4:
+        raise ValueError(
+            f"音频无声或过短（时长 {_y.size / 16000:.1f}s，RMS {_rms:.5f}），"
+            "请检查视频是否包含音轨")
     p1(0.5)
 
     # 2. ASR（带缓存；用统一 16k wav，与声纹/VAD 同源）
@@ -196,6 +206,7 @@ def run(video_path, attach_media=True, progress=None):
     meta['speaker'] = spk_info
     meta['recovered'] = recovered
     meta['asr_engine'] = asr_engine
+    meta['asr_failed_segments'] = int(getattr(segs, 'failed', 0) or 0)
     print(f"[run] rows {len(rows)} 段, 教师 {sum(1 for r in rows if r[3])}, "
           f"语言 {meta['lang']}, 双引擎一致率 {meta['agree']}")
 

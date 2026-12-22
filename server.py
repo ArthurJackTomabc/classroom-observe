@@ -46,11 +46,10 @@ _QUEUE = queue.Queue()
 
 def _save_tasks():
     try:
-        os.makedirs(os.path.dirname(TASKS_FILE), exist_ok=True)
-        with open(TASKS_FILE, "w", encoding="utf-8") as f:
-            json.dump(list(TASKS.values())[-200:], f, ensure_ascii=False)
-    except Exception:
-        pass
+        from pipeline.io_utils import atomic_write_json
+        atomic_write_json(TASKS_FILE, list(TASKS.values())[-200:])
+    except Exception as e:
+        print(f"[server] 任务记录保存失败: {e}")
 
 
 def _load_tasks():
@@ -63,8 +62,14 @@ def _load_tasks():
                     t["status"] = "error"
                     t["error"] = "服务重启中断，请重试"
                 TASKS[t["id"]] = t
-    except Exception:
-        pass
+    except Exception as e:
+        # 损坏文件备份保留供人工恢复，不静默吞掉让任务记录凭空消失
+        backup = TASKS_FILE + f".corrupt-{int(time.time())}"
+        try:
+            os.replace(TASKS_FILE, backup)
+        except OSError:
+            backup = "(备份失败)"
+        print(f"[server] tasks.json 损坏（{e}），已备份到 {backup}，任务列表从空开始")
 
 
 def _worker():

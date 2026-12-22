@@ -315,6 +315,7 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
             'vision': meta.get('vision'),
             'recovered': meta.get('recovered', 0),
             'asr_engine': meta.get('asr_engine'),
+            'asr_failed_segments': meta.get('asr_failed_segments', 0),
             'instruction_events': meta.get('instruction_events', []),
             'activity_confidence': meta.get('activity_confidence', []),
             'activity_source': meta.get('activity_source', 'rules'),

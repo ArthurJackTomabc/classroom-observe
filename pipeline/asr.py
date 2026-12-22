@@ -30,6 +30,17 @@ EN_PROMPT = (
 )
 
 
+_MODEL_CACHE = None
+
+
+def _get_model():
+    """模块级单例：主转写与补段共用同一份 Whisper，不再重复加载。"""
+    global _MODEL_CACHE
+    if _MODEL_CACHE is None:
+        _MODEL_CACHE = _load_model()
+    return _MODEL_CACHE
+
+
 def _load_model():
     _cuda_setup()
     from faster_whisper import WhisperModel
@@ -83,7 +94,7 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
     EN_PROMPT 的术语引导；此前 language=None 时 prompt 恒为 None）。
     """
     t0 = time.time()
-    model = _load_model()
+    model = _get_model()
     # 解码一次音频，语言预检与转写共用（detect_language 只接受 ndarray）
     from faster_whisper.audio import decode_audio
     audio = decode_audio(video_path, sampling_rate=16000)
@@ -110,6 +121,7 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
         audio, VadOptions(min_silence_duration_ms=400, speech_pad_ms=200,
                           max_speech_duration_s=15))
     rows = Transcript()
+    rows.failed = 0
     skipped = 0
     n_reg = max(len(vad_ts), 1)
     n_samples = len(audio)
@@ -152,6 +164,7 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
                     rows.append([round(max(a, off + s.start), 2),
                                  round(min(b, off + s.end), 2), text])
         except Exception as e:
+            rows.failed += 1
             print(f"[asr] 区间转写失败 {a:.1f}-{b:.1f}s: {e}")
         if progress:
             progress((ri + 1) / n_reg)
@@ -181,7 +194,6 @@ def _split_words(words, off, lo, hi):
     return rows
 
 
-_MODEL_CACHE = None
 
 
 def recover_gaps_whisper(wav_path, segs, lang="en", min_gap=1.2):
@@ -191,7 +203,6 @@ def recover_gaps_whisper(wav_path, segs, lang="en", min_gap=1.2):
     用主引擎自身补段（关闭内部 VAD，避免缺口再被过滤掉）。
     返回 [[a, b, text], ...]（按时间排序）。
     """
-    global _MODEL_CACHE
     from pipeline.vad import uncovered_speech
     try:
         gaps = uncovered_speech(wav_path, segs, min_gap=min_gap)
@@ -201,9 +212,7 @@ def recover_gaps_whisper(wav_path, segs, lang="en", min_gap=1.2):
     if not gaps:
         return []
     print(f"[asr] VAD 发现 {len(gaps)} 段英文漏转写，whisper 补段")
-    if _MODEL_CACHE is None:
-        _MODEL_CACHE = _load_model()
-    model = _MODEL_CACHE
+    model = _get_model()
     from pipeline.vad import read_wav
     y = read_wav(wav_path)
     prompt = EN_PROMPT if lang == "en" else ZH_PROMPT

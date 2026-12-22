@@ -13,7 +13,8 @@ SR = 16000
 def read_wav(path):
     import wave
     with wave.open(path, "rb") as w:
-        assert w.getframerate() == SR, f"需要 16kHz, 实际 {w.getframerate()}"
+        if w.getframerate() != SR:
+            raise ValueError(f"需要 16kHz, 实际 {w.getframerate()}")
         n_ch = w.getnchannels()
         y = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     if n_ch > 1:

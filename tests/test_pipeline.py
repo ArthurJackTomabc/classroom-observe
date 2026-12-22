@@ -12,6 +12,17 @@ from pipeline import asr, dual_asr, extract, fuse, sense_asr, speaker, vision
 import build_report
 
 
+def _fake_extract_audio(path, wav, enhance=False):
+    """写 2 秒 220Hz 正弦 wav（过 run_all 的静音短路检查）。"""
+    import math, struct, wave
+    Path(wav).parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(wav, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+        w.writeframes(b''.join(
+            struct.pack('<h', int(8000 * math.sin(2 * math.pi * 220 * i / 16000)))
+            for i in range(32000)))
+
+
 def test_pipeline_cache():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -23,6 +34,14 @@ def test_pipeline_cache():
             result = asr.Transcript([[0, 2, 'hello class']])
             result.lang = 'en'
             return result
+        def extract_audio(path, wav, enhance=False):
+            import math, struct, wave
+            Path(wav).parent.mkdir(parents=True, exist_ok=True)
+            with wave.open(wav, 'wb') as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+                w.writeframes(b''.join(
+                    struct.pack('<h', int(8000 * math.sin(2 * math.pi * 220 * i / 16000)))
+                    for i in range(32000)))
         def frames(path, out, fps):
             Path(out).mkdir(parents=True)
             (Path(out) / 'f000001.jpg').write_bytes(b'frame')
@@ -42,7 +61,7 @@ def test_pipeline_cache():
         with patch.object(run_all, 'CACHE', str(root / 'cache')), \
              patch.object(run_all, 'REPORTS', str(root / 'reports')), \
              patch.object(run_all, '_duration', return_value=2), \
-             patch.object(extract, 'extract_audio'), patch.object(extract, 'extract_frames', side_effect=frames), \
+             patch.object(extract, 'extract_audio', side_effect=_fake_extract_audio), patch.object(extract, 'extract_frames', side_effect=frames), \
              patch.object(sense_asr, 'transcribe',
                           side_effect=RuntimeError('SenseVoice 模型缺失')), \
              patch.object(asr, 'transcribe', side_effect=transcribe), \
@@ -92,7 +111,7 @@ def test_zh_whisper_fallback_not_cached():
         with patch.object(run_all, 'CACHE', str(root / 'cache')), \
              patch.object(run_all, 'REPORTS', str(root / 'reports')), \
              patch.object(run_all, '_duration', return_value=2), \
-             patch.object(extract, 'extract_audio'), patch.object(extract, 'extract_frames', side_effect=frames), \
+             patch.object(extract, 'extract_audio', side_effect=_fake_extract_audio), patch.object(extract, 'extract_frames', side_effect=frames), \
              patch.object(sense_asr, 'transcribe', side_effect=sense), \
              patch.object(asr, 'transcribe', side_effect=whisper), \
              patch.object(dual_asr, 'recover_gaps', return_value=[]), \
@@ -146,7 +165,7 @@ def test_dual_cache_realigned_after_engine_switch():
         with patch.object(run_all, 'CACHE', str(root / 'cache')), \
              patch.object(run_all, 'REPORTS', str(root / 'reports')), \
              patch.object(run_all, '_duration', return_value=8), \
-             patch.object(extract, 'extract_audio'), patch.object(extract, 'extract_frames', side_effect=frames), \
+             patch.object(extract, 'extract_audio', side_effect=_fake_extract_audio), patch.object(extract, 'extract_frames', side_effect=frames), \
              patch.object(sense_asr, 'transcribe', side_effect=sense), \
              patch.object(asr, 'transcribe', side_effect=whisper), \
              patch.object(dual_asr, 'recover_gaps', return_value=[]), \

@@ -30,7 +30,9 @@ def _recognizer():
 def _read_wav(path):
     import wave
     with wave.open(path, "rb") as w:
-        assert w.getframerate() == 16000 and w.getnchannels() == 1, "需 16k mono wav"
+        if w.getframerate() != 16000 or w.getnchannels() != 1:
+            raise ValueError(
+                f"需 16k mono wav，实际 {w.getframerate()}Hz/{w.getnchannels()}声道")
         import numpy as np
         return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
 
@@ -53,8 +55,14 @@ def _decode_ranges(rec, y, ranges):
 def transcribe_segments(wav_path, segs, out_json, progress=None):
     """对 whisper 每段 [a,b) 独立转写 → [{a,b,text}]，带缓存。"""
     if os.path.exists(out_json):
-        with open(out_json, encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(out_json, encoding="utf-8") as f:
+                cached = json.load(f)
+            if isinstance(cached, list):
+                return cached
+            print("[dual-asr] 缓存格式异常，重新计算")
+        except Exception as e:
+            print(f"[dual-asr] 缓存损坏（{e}），重新计算")
     rec = _recognizer()
     y = _read_wav(wav_path)
     out = []
@@ -75,8 +83,8 @@ def transcribe_segments(wav_path, segs, out_json, progress=None):
     for i, a, b, s in streams:
         out.append({"a": a, "b": b, "text": s.result.text.strip()})
     out.sort(key=lambda d: d["a"])
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False)
+    from pipeline.io_utils import atomic_write_json
+    atomic_write_json(out_json, out)
     print(f"[dual-asr] Paraformer 完成 {len(out)} 段, 耗时 {time.time() - t0:.0f}s")
     return out
 

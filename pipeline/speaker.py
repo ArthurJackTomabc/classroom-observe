@@ -32,7 +32,8 @@ def _mel2hz(m):
 def _read_wav(path):
     import wave
     with wave.open(path, "rb") as w:
-        assert w.getframerate() == SR, f"需要 16kHz, 实际 {w.getframerate()}"
+        if w.getframerate() != SR:
+            raise ValueError(f"需要 16kHz, 实际 {w.getframerate()}")
         n_ch = w.getnchannels()
         y = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     if n_ch > 1:
@@ -77,20 +78,26 @@ def _logmel_feature(seg, n_mels=40, max_frames=50):
 _CAMPP_EX = None      # sherpa-onnx 官方 extractor（首选）
 _CAMPP_SESS = None    # 裸 ONNX 会话（次选）
 _CAMPP_TRIED = False
+_CAMPP_LAST_FAIL = 0.0  # 初始化失败时刻；60 秒后允许重试（模型后补齐/瞬时故障）
 
 
 def _campp_backend():
     """→ (extractor, session)：至少一个非 None；都失败返回 (None, None)。"""
-    global _CAMPP_EX, _CAMPP_SESS, _CAMPP_TRIED
-    if _CAMPP_TRIED:
+    global _CAMPP_EX, _CAMPP_SESS, _CAMPP_TRIED, _CAMPP_LAST_FAIL
+    if _CAMPP_EX is not None or _CAMPP_SESS is not None:
         return _CAMPP_EX, _CAMPP_SESS
-    _CAMPP_TRIED = True
     import os
     from pipeline import config as C
     path = C.CAMPP_MODEL
     if not os.path.exists(path):
-        print(f"[speaker] CAM++ 模型缺失（{path}），用 log-mel 回退")
+        # 文件缺失不负缓存：模型后补齐时下个任务即可用上（stat 成本可忽略）
+        if not _CAMPP_TRIED:
+            print(f"[speaker] CAM++ 模型缺失（{path}），用 log-mel 回退")
+        _CAMPP_TRIED = True
         return None, None
+    if _CAMPP_TRIED and time.time() - _CAMPP_LAST_FAIL < 60:
+        return None, None  # 初始化刚失败过，60 秒内不重复尝试
+    _CAMPP_TRIED = True
     # 1) sherpa-onnx 官方接口：预处理与模型匹配，质量最好
     try:
         import sherpa_onnx
@@ -117,6 +124,8 @@ def _campp_backend():
     except Exception as e:
         print(f"[speaker] CAM++ 加载失败（{e}），用 log-mel 回退")
         _CAMPP_SESS = None
+    if _CAMPP_EX is None and _CAMPP_SESS is None:
+        _CAMPP_LAST_FAIL = time.time()
     return _CAMPP_EX, _CAMPP_SESS
 
 
@@ -157,6 +166,7 @@ def _embed_all(wav_path, segs):
 
     def collect(campp):
         feats, valid = [], []
+        failed = 0
         for i, (a, b, _) in enumerate(segs):
             seg = y[max(0, int(a * SR)):max(0, int(b * SR))]
             if seg.size < int(0.5 * SR) or float(np.sqrt(np.mean(seg * seg) + 1e-12)) < 0.005:
@@ -175,19 +185,23 @@ def _embed_all(wav_path, segs):
             else:
                 f = _campp_embed((ex, sess), seg) if campp else _logmel_feature(seg)
             if f is None and campp:
-                # Mixing embedding spaces makes clustering invalid (and can crash stack).
-                return None, []
+                # 单段嵌入失败只跳过该段（标待核）；失败过多才整批回退
+                # log-mel（混用两种嵌入空间会让聚类无效）
+                failed += 1
+                continue
             if f is not None:
                 feats.append(f)
                 valid.append(i)
-        return feats, valid
+        return feats, valid, failed
 
-    feats, valid = collect(use_campp)
+    feats, valid, failed = collect(use_campp)
     backend = "campp" if use_campp else "logmel"
-    if feats is None:
-        print("[speaker] CAM++ 推理失败，全部段回退 log-mel")
-        feats, valid = collect(False)
+    if use_campp and failed > max(2, 0.1 * (len(valid) + failed)):
+        print(f"[speaker] CAM++ 嵌入失败 {failed} 段（过多），全部段回退 log-mel")
+        feats, valid, _ = collect(False)
         backend = "logmel"
+    elif failed:
+        print(f"[speaker] CAM++ 嵌入失败 {failed} 段，已跳过标待核")
     if not feats:
         return None, [], "none"
     X = np.stack(feats)

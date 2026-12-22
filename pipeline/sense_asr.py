@@ -95,10 +95,17 @@ def ensure_model():
     return model_dir()
 
 
+_REC_CACHE = {}
+
+
 def _recognizer(language):
+    """模块级缓存：一节课探针(auto)+主解码(zh)+补段(zh) 只加载两份模型，
+    不再每次调用重载 228MB。"""
+    if language in _REC_CACHE:
+        return _REC_CACHE[language]
     import sherpa_onnx
     d = ensure_model()
-    return sherpa_onnx.OfflineRecognizer.from_sense_voice(
+    rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=os.path.join(d, "model.int8.onnx"),
         tokens=os.path.join(d, "tokens.txt"),
         num_threads=C.SENSEVOICE_THREADS,
@@ -107,6 +114,8 @@ def _recognizer(language):
         language=language,
         use_itn=True,
     )
+    _REC_CACHE[language] = rec
+    return rec
 
 
 def _speech_regions(y):
