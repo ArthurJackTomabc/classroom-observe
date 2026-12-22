@@ -188,17 +188,20 @@ def _clause(text, pos):
 
 
 def _teacher_utterances(rows, dual):
-    """相邻教师段（间隔<2.5s）合并为一句指令单元，附第二引擎文本。"""
+    """相邻同说话人段（间隔<2.5s）合并为一句指令单元，附第二引擎文本。
+
+    学生段也保留（is_teacher=False）：声纹把教师指令段误标学生时，
+    强指令模式还能救援（见 extract_instruction_events 的过滤）。
+    """
     utts = []
     for i, r in enumerate(rows):
-        if not r[3]:
-            continue
         t2 = ''
         if dual:
             t2 = dual.get(str(i), dual.get(i, '')) or ''
             if isinstance(t2, dict):
                 t2 = t2.get('text', '')
-        if (utts and r[0] - utts[-1]['end'] < 2.5
+        if (utts and utts[-1]['is_teacher'] == bool(r[3])
+                and r[0] - utts[-1]['end'] < 2.5
                 and r[1] - utts[-1]['start'] < 30
                 and len(utts[-1]['text']) < 120):
             utts[-1]['end'] = r[1]
@@ -206,7 +209,8 @@ def _teacher_utterances(rows, dual):
             if t2:
                 utts[-1]['dual'] += t2
         else:
-            utts.append({'start': r[0], 'end': r[1], 'text': r[2], 'dual': t2})
+            utts.append({'start': r[0], 'end': r[1], 'text': r[2], 'dual': t2,
+                         'is_teacher': bool(r[3])})
     return utts
 
 
@@ -285,13 +289,21 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
                         continue
             kept.append((act, strength, pos))
         hits = kept
+        if not u['is_teacher']:
+            # 误标救援：学生段只认强指令模式（声纹误标的教师指令），
+            # 且排除学生提问/复述形态（“老师，小组讨论吗？”不是指令）
+            if re.search(r'老师|吗[？?]?$|[？?]', text):
+                continue
+            hits = [(a, st * 0.85, pos) for a, st, pos in hits if st >= 1.4]
+            if not hits:
+                continue
 
         # 结束事件：通用结束清全部先验，特定结束只清对应活动；
         # 同句后面紧跟新活动指令时不单独记结束（新指令会覆盖旧状态）
         end_specs = [(None, _END_PAT[lang])]
         end_specs += [(act, pat) for act, pat in
                       (_ZH_END_ACT if lang == 'zh' else _EN_END_ACT).items()]
-        for end_act, end_pat in end_specs:
+        for end_act, end_pat in (end_specs if u['is_teacher'] else []):
             end_m = re.search(end_pat, probe, re.I)
             if not end_m:
                 continue
@@ -654,6 +666,34 @@ def build_acts(rows, windows, dur, meta=None):
             del segs[i]
             changed = True
             break
+    # 无指令支撑的短活动段多为误判碎片（授课问答中学生长回答+站立尖峰
+    # 冒出的十几秒“上台”、齐读冒出的短“讨论”）：<25s 且附近无该活动
+    # 开始指令的，并入相邻更长段；有指令支撑的短活动（如30秒小组核对）保留
+    changed = True
+    while changed and len(segs) > 1:
+        changed = False
+        for i, seg in enumerate(segs):
+            a, b, act = seg[0], seg[1], seg[2]
+            if act == LECTURE or b - a >= 25:
+                continue
+            supported = any(e['kind'] == 'start' and e['act'] == act
+                            and a - 90 <= (e['queued_from'] or e['end']) <= b
+                            for e in events)
+            if supported:
+                continue
+            left = segs[i - 1] if i > 0 else None
+            right = segs[i + 1] if i < len(segs) - 1 else None
+            if left and (not right or left[1] - left[0] >= right[1] - right[0]):
+                left[1] = seg[1]
+                left[3].extend(seg[3])
+            elif right:
+                right[0] = seg[0]
+                right[3] = seg[3] + right[3]
+            else:
+                break
+            del segs[i]
+            changed = True
+            break
     # 相邻同标签再合并
     merged = []
     for seg in segs:
@@ -662,6 +702,21 @@ def build_acts(rows, windows, dur, meta=None):
             merged[-1][3].extend(seg[3])
         else:
             merged.append(seg)
+
+    # 边界吸附：5 秒网格边界吸附到附近指令结束时刻/语音段边界，
+    # 活动起止与真实指令/发言对齐（吸附后段长 <5s 则放弃该吸附）
+    snap_points = sorted({round(e['end'], 2) for e in events
+                          if e['kind'] == 'start'}
+                         | {round(r[0], 2) for r in rows}
+                         | {round(r[1], 2) for r in rows})
+    for i in range(len(merged) - 1):
+        boundary = merged[i][1]
+        near = [t for t in snap_points if abs(t - boundary) <= 4]
+        if not near:
+            continue
+        t = min(near, key=lambda x: abs(x - boundary))
+        if t - merged[i][0] >= 5 and merged[i + 1][1] - t >= 5:
+            merged[i][1] = merged[i + 1][0] = t
 
     acts, confidences = [], []
     for a, b, s, idxs in merged:

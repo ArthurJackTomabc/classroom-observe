@@ -340,6 +340,32 @@ def test_english_real_lesson_phrasing():
     print("ok english_real_lesson")
 
 
+def test_student_labeled_strong_instruction_rescue():
+    # 声纹把教师指令段误标学生：强指令模式仍应抽出事件
+    rows = [[0, 5, "下面我们看这道题。", True],
+            [5, 9, "请同学们小组讨论三分钟。", False],
+            [9, 60, "我觉得应该这样算。", False],
+            [60, 66, "老师，小组讨论完了吗？", False]]
+    events = A.extract_instruction_events(rows, {}, 'zh')
+    starts = [e for e in events if e['kind'] == 'start']
+    assert len(starts) == 1 and starts[0]['act'] == A.DISCUSS, events
+    assert starts[0]['strength'] < 1.5  # 救援事件强度打折
+
+
+def test_boundary_snapping():
+    # 活动边界应吸附到指令结束时刻，而非停在 5 秒网格
+    rows = [[0, 20, "我们先复习一下上节课的内容，函数的定义域和值域。", True],
+            [20, 23, "请同学们小组讨论三分钟。", True],
+            [23, 40, "我觉得选A。", False],
+            [40, 55, "不对，应该选B，你看这里。", False],
+            [55, 70, "嗯，那我们再算一遍。", False]]
+    meta = {'lang': 'zh', 'dual': {}}
+    acts = A.build_acts(rows, [], 70, meta)
+    disc = [a for a in acts if a[2] == A.DISCUSS]
+    assert disc, acts
+    assert abs(disc[0][0] - 23) <= 1.0, acts
+
+
 if __name__ == "__main__":
     test_self_vs_test()
     test_discussion_with_teacher_interjection()
@@ -356,4 +382,6 @@ if __name__ == "__main__":
     test_real_phrasing_and_asr_typos()
     test_choral_reading_not_stage()
     test_english_real_lesson_phrasing()
+    test_student_labeled_strong_instruction_rescue()
+    test_boundary_snapping()
     print("ALL PASS")

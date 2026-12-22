@@ -131,8 +131,52 @@ def _speech_regions(y):
         return out
 
 
+def _norm_lang(raw):
+    """sherpa 结果语种是 '<|zh|>' 形式，归一化为 'zh'（旧版直接比 'zh' 永不命中，
+    一直靠汉字数兜底判语种，中英混排课有误判风险）。"""
+    m = re.search(r"<\|([^|]*)\|>", raw or "")
+    return (m.group(1) if m else (raw or "")).strip().lower()
+
+
+def _split_tokens(tokens, timestamps, offset, lo, hi):
+    """用逐字时间戳把一个 VAD 区间切成句子级子段 → [(a, b, text), ...]。
+
+    VAD 区间最长 15 秒、内部停顿 <400ms 时师生轮替会被并成一段，声纹嵌入
+    混入两人声音、指令时刻也糊。按字间停顿切：停顿 ≥0.8s 必切，句末标点
+    后停顿 ≥0.4s 切，子段超 10s 在最大停顿处切。无时间戳时返回 None。
+    """
+    if not tokens or not timestamps or len(tokens) != len(timestamps):
+        return None
+    cuts = [0]
+    for i in range(1, len(tokens)):
+        gap = timestamps[i] - timestamps[i - 1]
+        prev = tokens[i - 1]
+        if gap >= 0.8 or (gap >= 0.4 and prev in "。！？；.!?;"):
+            cuts.append(i)
+    cuts.append(len(tokens))
+    # 超长子段在内部最大字间停顿处再切（递归一层足够：15s 最多切两次）
+    refined = []
+    for c0, c1 in zip(cuts, cuts[1:]):
+        while c1 - c0 > 1 and timestamps[c1 - 1] - timestamps[c0] > 10:
+            gaps = [(timestamps[i] - timestamps[i - 1], i)
+                    for i in range(c0 + 1, c1)]
+            mid = max(gaps)[1]
+            refined.append((c0, mid))
+            c0 = mid
+        refined.append((c0, c1))
+    out = []
+    for c0, c1 in refined:
+        text = _TAG_RE.sub("", "".join(tokens[c0:c1])).strip()
+        if not text:
+            continue
+        a = max(lo, min(offset + timestamps[c0], hi))
+        b = max(a + 0.1, min(offset + timestamps[c1 - 1] + 0.35, hi + 0.1))
+        out.append((round(a, 2), round(b, 2), text))
+    return out or None
+
+
 def _decode(rec, y, regions):
-    """批量解码 → [(a, b, text, lang), ...]，过滤空文本。"""
+    """批量解码 → [(a, b, text, lang), ...]，过滤空文本；长区间按字间停顿切子段。"""
     streams = []
     for a, b in regions:
         i0, i1 = max(int((a - 0.1) * 16000), 0), min(int((b + 0.1) * 16000), len(y))
@@ -140,14 +184,20 @@ def _decode(rec, y, regions):
             continue
         s = rec.create_stream()
         s.accept_waveform(16000, y[i0:i1])
-        streams.append((a, b, s))
+        streams.append((a, b, i0 / 16000.0, s))
     out = []
-    for a, b, s in streams:
+    for a, b, offset, s in streams:
         rec.decode_streams([s])
+        lang = _norm_lang(getattr(s.result, "lang", ""))
+        sub = _split_tokens(getattr(s.result, "tokens", None),
+                            getattr(s.result, "timestamps", None),
+                            offset, a - 0.1, b + 0.1)
+        if sub:
+            out.extend((x, y2, t, lang) for x, y2, t in sub)
+            continue
         text = _TAG_RE.sub("", s.result.text or "").strip()
         if text:
-            out.append((round(a, 2), round(b, 2), text,
-                        getattr(s.result, "lang", "") or ""))
+            out.append((round(a, 2), round(b, 2), text, lang))
     return out
 
 
@@ -209,4 +259,22 @@ def transcribe(wav_path, progress=None):
     rows.sort(key=lambda r: r[0])
     print(f"[sense-asr] 完成 {len(rows)} 段/{len(regions)} 语音区间, "
           f"语言 zh, 耗时 {time.time() - t0:.1f}s")
+    return rows
+
+
+def recover_gaps(wav_path, segs, min_gap=1.2):
+    """VAD 找漏段 → SenseVoice 补转写 → [[a, b, text], ...]。
+
+    主引擎是 SenseVoice 时用它补段（文本质量高于 Paraformer-small，
+    补回的教师指令更易被指令抽取命中）；失败抛异常，调用方回退 Paraformer。
+    """
+    from pipeline.vad import read_wav, uncovered_speech
+    gaps = uncovered_speech(wav_path, segs, min_gap=min_gap)
+    if not gaps:
+        return []
+    print(f"[sense-asr] VAD 发现 {len(gaps)} 段漏转写，SenseVoice 补转写")
+    y = read_wav(wav_path)
+    got = _decode(_recognizer("zh"), y, gaps)
+    rows = [[a, b, t] for a, b, t, _l in got if t]
+    print(f"[sense-asr] 补回 {len(rows)} 段")
     return rows

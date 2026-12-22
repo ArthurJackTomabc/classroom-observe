@@ -162,7 +162,7 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
     rows = []
     for i, ((a, b, text), cl) in enumerate(zip(segments, clusters)):
         is_teacher = (cl == 0)
-        t2 = (dual[i] if isinstance(dual, list) else (dual.get(i) if dual else None)) if dual else ''
+        t2 = (dual[i] if i < len(dual) else '') if isinstance(dual, list) else ((dual.get(i) if dual else None) or '')
         if isinstance(t2, dict):
             t2 = t2.get('text', '')
         q = _tag_question(text, t2 or '', W, lang) if is_teacher else -1
@@ -188,7 +188,7 @@ def _dual_texts(rows, dual, i):
     """第 i 段的两引擎文本（dual 兼容 list / dict）。"""
     if dual is None:
         return rows[i][2], ''
-    t2 = dual[i] if isinstance(dual, list) else dual.get(i) or dual.get(str(i)) or ''
+    t2 = (dual[i] if i < len(dual) else '') if isinstance(dual, list) else dual.get(i) or dual.get(str(i)) or ''
     if isinstance(t2, dict):
         t2 = t2.get('text', '')
     return rows[i][2], t2

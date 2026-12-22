@@ -98,12 +98,28 @@ def test_short_seg_sparse_valid_no_crash():
         os.remove(path)
 
 
+def test_pick_teacher_cue_tiebreak():
+    # 讨论课学生簇时长反超教师：时长接近时靠教师口吻密度裁决，不整体标反
+    segs = [[0, 30, "请同学们看黑板，我们来讨论一下。"],
+            [30, 70, "我觉得这个答案是对的，因为代入以后成立。"],
+            [70, 100, "注意，接下来我们看第二题，请大家举手。"]]
+    valid = [0, 1, 2]
+    labels = [0, 1, 0]
+    unsure = [False, False, False]
+    dur = {0: 60.0, 1: 70.0}  # 学生簇更长但只长 1.17 倍
+    assert speaker._pick_teacher(segs, valid, labels, unsure, dur) == 0
+    # 时长悬殊时仍按时长（口吻不推翻明显证据）
+    assert speaker._pick_teacher(segs, valid, labels, unsure,
+                                 {0: 60.0, 1: 200.0}) == 1
+
+
 if __name__ == "__main__":
     test_vad_regions()
     test_uncovered_speech()
     test_speaker_teacher_remap()
     test_short_seg_sparse_valid_no_crash()
     print("ALL PASS")
+    test_pick_teacher_cue_tiebreak()
 
 
 def test_fractional_gap_and_bounds():

@@ -133,6 +133,9 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
                 vad_filter=False, condition_on_previous_text=False,
                 initial_prompt=prompt, no_speech_threshold=0.6,
                 log_prob_threshold=-1.0, compression_ratio_threshold=2.4,
+                # 英文词级时间戳可靠，用来按词间停顿切分师生轮替；
+                # 中文词级切分会丢字/重字，不启用（中文走 SenseVoice 逐字切段）
+                word_timestamps=(language == "en"),
                 temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
             for s in sub_segs:
                 text = s.text.strip()
@@ -140,7 +143,12 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
                         and getattr(s, "avg_logprob", 0.0) < -1.0):
                     skipped += 1
                     continue
-                if text:
+                if not text:
+                    continue
+                words = getattr(s, "words", None) or []
+                if language == "en" and len(words) >= 2:
+                    rows.extend(_split_words(words, off, a, b))
+                else:
                     rows.append([round(max(a, off + s.start), 2),
                                  round(min(b, off + s.end), 2), text])
         except Exception as e:
@@ -152,6 +160,24 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
     rows.lang = lang  # type: ignore[attr-defined]
     print(f"[asr] 完成 {len(rows)} 段/{len(vad_ts)} 语音区间(过滤低置信 {skipped}), "
           f"语言 {lang}, 耗时 {time.time()-t0:.1f}s")
+    return rows
+
+
+def _split_words(words, off, lo, hi):
+    """英文词级时间戳 → 按词间停顿（≥0.8s）切分的子段，边界夹在 [lo, hi]。"""
+    out, cur = [], [words[0]]
+    for prev, w in zip(words, words[1:]):
+        if w.start - prev.end >= 0.8:
+            out.append(cur)
+            cur = []
+        cur.append(w)
+    out.append(cur)
+    rows = []
+    for grp in out:
+        text = "".join(w.word for w in grp).strip()
+        if text:
+            rows.append([round(max(lo, off + grp[0].start), 2),
+                         round(min(hi, off + grp[-1].end), 2), text])
     return rows
 
 

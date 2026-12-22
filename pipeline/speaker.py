@@ -217,6 +217,34 @@ def _smooth_labels(segs, valid, labels, window=20.0):
     return labels
 
 
+# 教师口吻线索（中英）：教师簇判定不能只看发言时长——讨论/汇报占比高的课
+# 学生簇总时长可能反超教师，只看时长会把师生整体标反。
+_TEACHER_CUES = ('同学们', '请大家', '请同学们', '我们来', '看黑板', '注意',
+                 '讨论一下', '举手', '请坐', '接下来我们', '大家看',
+                 'everyone', 'everybody', 'please look', "let's", 'sit down',
+                 'pay attention', 'open your', 'raise your hand')
+
+
+def _pick_teacher(segs, valid, labels, unsure, dur):
+    """教师簇 = 发言时长最长者；时长接近（<1.5倍）时用教师口吻密度裁决。"""
+    ranked = sorted(dur, key=dur.get, reverse=True)
+    if len(ranked) < 2 or dur[ranked[0]] >= dur[ranked[1]] * 1.5:
+        return ranked[0]
+    cues = {k: 0 for k in ranked}
+    for j, i in enumerate(valid):
+        if unsure[j]:
+            continue
+        text = (segs[i][2] or '').lower()
+        cues[int(labels[j])] = cues.get(int(labels[j]), 0) + sum(
+            1 for c in _TEACHER_CUES if c in text)
+    density = {k: cues.get(k, 0) / max(dur[k] / 60.0, 0.1) for k in ranked}
+    best = max(ranked, key=lambda k: density[k])
+    if cues.get(best, 0) >= 3 and density[best] >= density[ranked[0]] * 2:
+        print(f"[speaker] 时长接近 {dur}，口吻线索 {cues} → 教师簇 {best}")
+        return best
+    return ranked[0]
+
+
 def assign_speakers_ex(wav_path, segs, n_clusters=2):
     """→ (clusters, teacher, info)。clusters 与 segs 对齐，教师=0，-1=无法判定。"""
     t0 = time.time()
@@ -249,7 +277,7 @@ def assign_speakers_ex(wav_path, segs, n_clusters=2):
     if not dur:
         print("[speaker] 全部段置信度不足，标待核")
         return [-1] * len(segs), 0, {"backend": backend, "valid": len(valid)}
-    teacher_raw = max(dur, key=dur.get)
+    teacher_raw = _pick_teacher(segs, valid, labels, unsure, dur)
     # 重映射：教师→0，其余按原标签顺序→1..
     others = sorted(k for k in range(n_clusters) if k != teacher_raw)
     remap = {teacher_raw: 0}

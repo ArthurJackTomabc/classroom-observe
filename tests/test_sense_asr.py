@@ -131,9 +131,26 @@ def test_ensure_model_download_and_offline():
                 assert '自动下载已关闭' in str(e)
 
 
+def test_norm_lang_and_token_split():
+    # sherpa 语种标签是 '<|zh|>' 形式（旧版直接比 'zh' 永不命中）
+    assert sense_asr._norm_lang('<|zh|>') == 'zh'
+    assert sense_asr._norm_lang('<|en|>') == 'en'
+    assert sense_asr._vote_lang([(0, 1, 'hello', 'en'), (1, 2, '你好世界这节课', 'zh')]) in ('zh', 'en')
+    # 逐字时间戳切段：句末标点+停顿切、长停顿切
+    tokens = list('请同学们小组讨论。') + list('老师我们组好了')
+    ts = [i * 0.25 for i in range(9)] + [3.2 + i * 0.25 for i in range(7)]
+    sub = sense_asr._split_tokens(tokens, ts, offset=10.0, lo=9.9, hi=15.0)
+    assert [t for _a, _b, t in sub] == ['请同学们小组讨论。', '老师我们组好了'], sub
+    assert sub[0][0] == 10.0 and sub[1][0] == 13.2
+    # 无时间戳不切
+    assert sense_asr._split_tokens(tokens, None, 0, 0, 9) is None
+    assert sense_asr._split_tokens(tokens, ts[:-1], 0, 0, 9) is None
+
+
 if __name__ == '__main__':
     test_zh_primary()
     test_en_probe_hands_back()
     test_vote_fallback_without_lang_tags()
     test_ensure_model_download_and_offline()
+    test_norm_lang_and_token_split()
     print('ALL PASS')

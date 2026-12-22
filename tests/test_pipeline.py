@@ -107,7 +107,63 @@ def test_zh_whisper_fallback_not_cached():
             data = json.loads(next((root / 'reports').glob('*.json')).read_text())
             assert data['meta']['asr_engine'] == 'sensevoice', data['meta']
 
+
+def test_dual_cache_realigned_after_engine_switch():
+    """回退 Whisper 落盘的 dual 按旧切段对齐；SenseVoice 重试成功、切段变多后
+    必须重算 dual，而不是复用旧文件导致交叉验证错位/越界。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        source = root / 'lesson.mp4'
+        source.write_bytes(b'zh-lesson-dual')
+        calls = {'sense': 0, 'dual': 0}
+        def sense(wav, progress=None):
+            calls['sense'] += 1
+            if calls['sense'] == 1:
+                raise RuntimeError('模型下载失败')
+            rows = sense_asr.Transcript(
+                [[0, 2, '同学们好'], [3, 5, '小组讨论三分钟'], [6, 8, '开始']])
+            rows.lang = 'zh'
+            return rows
+        def whisper(*args, **kwargs):
+            rows = asr.Transcript([[0, 8, '同学们好小组讨论三分钟开始']])
+            rows.lang = 'zh'
+            return rows
+        def dual_segments(wav, segs, out_json, progress=None):
+            # 模拟真实 dual_asr 的文件缓存语义：文件在就直接返回旧内容
+            if Path(out_json).exists():
+                return json.loads(Path(out_json).read_text())
+            calls['dual'] += 1
+            out = [{'a': a, 'b': b, 'text': t} for a, b, t in segs]
+            Path(out_json).write_text(json.dumps(out, ensure_ascii=False))
+            return out
+        def frames(path, out, fps):
+            Path(out).mkdir(parents=True)
+            (Path(out) / 'f000001.jpg').write_bytes(b'frame')
+        def analyze(path, dur, out, progress=None):
+            result = {'windows': [], 'model': 'fake'}
+            Path(out).write_text(json.dumps(result))
+            return result
+        with patch.object(run_all, 'CACHE', str(root / 'cache')), \
+             patch.object(run_all, 'REPORTS', str(root / 'reports')), \
+             patch.object(run_all, '_duration', return_value=8), \
+             patch.object(extract, 'extract_audio'), patch.object(extract, 'extract_frames', side_effect=frames), \
+             patch.object(sense_asr, 'transcribe', side_effect=sense), \
+             patch.object(asr, 'transcribe', side_effect=whisper), \
+             patch.object(dual_asr, 'recover_gaps', return_value=[]), \
+             patch.object(dual_asr, 'transcribe_segments', side_effect=dual_segments), \
+             patch.object(speaker, 'assign_speakers_ex',
+                          side_effect=lambda wav, segs: ([0] * len(segs), 0, {})), \
+             patch.object(vision, 'analyze', side_effect=analyze), \
+             patch.object(build_report, 'build', return_value='report.html'):
+            run_all.run(str(source), attach_media=False)   # 回退 Whisper, dual=1 段
+            run_all.run(str(source), attach_media=False)   # SenseVoice 成功, 3 段
+            assert calls == {'sense': 2, 'dual': 2}, calls  # dual 必须按新切段重算
+            data = json.loads(next((root / 'reports').glob('*.json')).read_text())
+            assert data['meta']['asr_engine'] == 'sensevoice'
+            assert len(data['rows']) == 3, data['rows']
+
 if __name__ == '__main__':
     test_pipeline_cache()
     test_zh_whisper_fallback_not_cached()
+    test_dual_cache_realigned_after_engine_switch()
     print('ALL PASS')

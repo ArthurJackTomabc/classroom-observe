@@ -150,12 +150,20 @@ def run(video_path, attach_media=True, progress=None):
     if lang is None:
         lang = fuse.detect_lang(segs)
 
-    # 3. VAD 补段（whisper 漏段）→ 合并排序
-    #    中文课用 Paraformer 第二引擎补；英语课用 whisper 自身补（无中文引擎可用）
+    # 3. VAD 补段（主引擎漏段）→ 合并排序
+    #    中文课 SenseVoice 主引擎时用 SenseVoice 补（文本质量高于
+    #    Paraformer-small），失败回退 Paraformer；英语课用 whisper 自身补
     recovered = 0
     try:
         if lang == "zh":
-            extra = dual_asr.recover_gaps(wav, segs, lang=lang)
+            extra = None
+            if asr_engine == "sensevoice":
+                try:
+                    extra = sense_asr.recover_gaps(wav, segs)
+                except Exception as e:
+                    print(f"[run] SenseVoice 补段失败（{e}），回退 Paraformer 补段")
+            if extra is None:
+                extra = dual_asr.recover_gaps(wav, segs, lang=lang)
         else:
             extra = asr.recover_gaps_whisper(wav, segs, lang=lang)
         if extra:
@@ -171,11 +179,17 @@ def run(video_path, attach_media=True, progress=None):
     clusters, _teacher, spk_info = speaker.assign_speakers_ex(wav, segs)
     stage('声纹聚类', 55, 5)(1)
     if lang == "zh":
-        if not _cache_ok(dual_json, asr_key) and os.path.exists(dual_json):
+        # dual 逐段对齐主引擎切段：缓存键必须绑定实际切段，而不只是 asr_key。
+        # 否则 SenseVoice 首次失败回退 Whisper 时落盘的 dual（按 Whisper 切段），
+        # 会在下次 SenseVoice 成功、切段变化后被复用，交叉验证错位甚至越界。
+        dual_key = hashlib.sha256(
+            (asr_key + asr_engine + repr([(round(a, 2), round(b, 2)) for a, b, _t in segs])).encode()
+        ).hexdigest()
+        if not _cache_ok(dual_json, dual_key) and os.path.exists(dual_json):
             os.remove(dual_json)
         dual = dual_asr.transcribe_segments(wav, segs, dual_json,
                                             progress=stage('二次转写', 60, 8))
-        _cache_mark(dual_json, asr_key)
+        _cache_mark(dual_json, dual_key)
     else:
         dual = None
     rows, meta = fuse.tag_rows(segs, clusters, dual, lang=lang, speaker_info=spk_info)

@@ -125,6 +125,14 @@ def test_recover_gaps_whisper_no_gaps():
         assert asr.recover_gaps_whisper('x.wav', [[0, 9, 'a']], lang='en') == []
 
 
+def test_split_words_by_pause():
+    W = lambda word, a, b: SimpleNamespace(word=word, start=a, end=b)
+    words = [W(' Work', 0.0, 0.4), W(' in', 0.4, 0.6), W(' pairs.', 0.6, 1.0),
+             W(' I', 2.2, 2.4), W(' think', 2.4, 2.8), W(' so.', 2.8, 3.1)]
+    rows = asr._split_words(words, off=10.0, lo=10.0, hi=14.0)
+    assert rows == [[10.0, 11.0, 'Work in pairs.'], [12.2, 13.1, 'I think so.']], rows
+
+
 if __name__ == '__main__':
     test_auto_detect_injects_prompt()
     test_auto_detect_zh_prompt()
@@ -134,4 +142,5 @@ if __name__ == '__main__':
     test_short_region_skipped()
     test_recover_gaps_whisper_absolute_timestamps()
     test_recover_gaps_whisper_no_gaps()
+    test_split_words_by_pause()
     print('ALL PASS')
