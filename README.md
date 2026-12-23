@@ -21,7 +21,8 @@ python server.py
 - **中文主转写**：阿里 SenseVoiceSmall（sherpa-onnx int8，模型约 228MB，中文 CER 远低于 Whisper、CPU 约 17 倍实时）。首次分析中文课时自动下载到 `models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/`（约 163MB）；离线部署请预先下载解压并设 `CLASSROOM_SENSEVOICE_DOWNLOAD=0`。模型不可用时自动回退 Whisper；`CLASSROOM_ZH_ASR=whisper` 可切回旧行为。
 - **英文主转写/回退**：faster-whisper。自动挑选本地模型，优先 `models/faster-whisper-turbo-int8/`（large-v3-turbo 的 int8 CTranslate2 量化，约 820MB，≤1GB，中文数学术语识别显著优于 small），其次 `models/faster-whisper-small/`；都没有时按 `CLASSROOM_WHISPER_MODEL`（默认 medium）联网下载。也可设置 `CLASSROOM_WHISPER_MODEL` 为本地完整 CTranslate2 模型目录或 faster-whisper 支持的模型名。离线部署请提前准备完整模型文件，而非仅 model.bin。
 - **中文辅助转写**：下载并解压 [sherpa-onnx Paraformer-zh small](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2) 到 `models/sherpa-onnx-paraformer-zh-small-2024-03-09/`，包含 `model.int8.onnx` 和 `tokens.txt`。英文课不使用这个中文引擎。
-- **姿态**：将 YOLO11n-pose ONNX 放在 `models/weights/yolo11n-pose.onnx`。如需从 [YOLO11n-pose 权重](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n-pose.pt) 导出，安装 `ultralytics`，运行 `yolo export model=models/weights/yolo11n-pose.pt format=onnx imgsz=960`。权重和导出尺寸应与配置一致。
+- **姿态**：默认 YOLO11s-pose（约 20MB，检出与关键点精度优于 n 档）。首次分析时若 `models/weights/yolo11s-pose.onnx` 缺失，会尝试从 Ultralytics 官方发布下载 pt 并导出（导出需 `pip install ultralytics`）；仍不可用且已有 `yolo11n-pose.onnx` 时自动回退 n 档，报告 meta 如实记录实际模型。也可手动导出：`yolo export model=models/weights/yolo11s-pose.pt format=onnx imgsz=960`。权重和导出尺寸应与配置一致；纯 CPU 机器觉得慢可设 `CLASSROOM_YOLO_MODEL=yolo11n-pose`。
+- **小模型组合（1G 内，可选但推荐）**：本地装 [Ollama](https://ollama.com) 后拉两个模型——`ollama pull qwen3:0.6b`（约 523MB）与 `ollama pull znbang/bge:small-zh-v1.5-q8_0`（约 26MB），加上姿态 s 模型总新增约 570MB。文本不出本机；Ollama 未装或模型未拉时自动回退纯规则，不影响分析。见下方“小模型三路投票”。
 - **声纹**：下载 [CAM++ 声纹模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx)（约 28MB）到 `models/3dspeaker_speech_campplus_sv_zh_en_16k_common.onnx`，或经 `CLASSROOM_CAMPP_MODEL` 指定路径。优先走 sherpa-onnx 官方 `SpeakerEmbeddingExtractor`（内置匹配的 fbank+CMN 预处理）；缺失/失败回退裸 ONNX，再回退 log-mel（效果有限）。
 
 ## 参数
@@ -31,7 +32,9 @@ python server.py
 | `CLASSROOM_WHISPER_MODEL` | 自动挑本地 turbo-int8 / small，否则 medium | 转写模型 |
 | `CLASSROOM_WHISPER_DEVICE` / `CLASSROOM_WHISPER_COMPUTE` | cuda / int8_float16 | 推理设备与精度；加载失败可回退 CPU int8 |
 | `CLASSROOM_WHISPER_BEAM` | 5 | 解码 beam size |
-| `CLASSROOM_YOLO_MODEL` / `CLASSROOM_YOLO_IMGSZ` / `CLASSROOM_YOLO_CONF` | yolo11n-pose / 960 / 0.25 | 姿态模型、输入尺寸与阈值 |
+| `CLASSROOM_YOLO_MODEL` / `CLASSROOM_YOLO_IMGSZ` / `CLASSROOM_YOLO_CONF` | yolo11s-pose / 960 / 0.25 | 姿态模型、输入尺寸与阈值；s 文件缺失且有 n 时回退 n |
+| `CLASSROOM_SMALL_MODELS` | 1 | 1G 内小模型组合（本地 Ollama 三路投票）；0 关闭 |
+| `CLASSROOM_OLLAMA_URL` / `CLASSROOM_SMALL_EMBED_MODEL` / `CLASSROOM_SMALL_CHAT_MODEL` | `http://127.0.0.1:11434` / `znbang/bge:small-zh-v1.5-q8_0` / `qwen3:0.6b` | 小模型服务与模型名 |
 | `CLASSROOM_FRAME_FPS` | 1 | 抽帧率（正整数） |
 | `CLASSROOM_TEACHER_ZONE` | -1（自动） | 讲台区 y 边界（画面高度比例）；行为计数只统计该线以下的学生区 |
 | `CLASSROOM_ENHANCE` | 0 | 设为 1 开启音频高通与降噪，可能损伤人声，需对比验证 |
@@ -47,7 +50,7 @@ python server.py
 
 默认 1fps、每 2 秒一个候选窗口，短暂动作可能漏掉；可尝试 `CLASSROOM_FRAME_FPS=2` 提高采样，但处理时间与存储占用会增加。更清晰的全身机位或合适的更大 pose 模型可能有所帮助，远景和遮挡仍需人工复核。更新后需重新分析视频，旧报告不会自动新增候选列表。
 
-画面层另做跨帧人物追踪（贪心匹配，无新模型）：轨迹出生在学生区、随后中心明显上移并进入讲台区停留，记为“疑似学生上台”事件并作为上台分享的画面证据；出生在讲台区的轨迹视为教师，巡视后返回不误报；前排学生起立擦过讲台区边界但中心未上移不计数。机位看不到讲台或检出太稀疏时该信号为零、活动判定保持中性，不会反向误导。视觉大模型裁决低置信段尚未接入，待本地模型档位确定后再做。
+画面层另做跨帧人物追踪（贪心匹配，无新模型）：轨迹出生在学生区、随后中心明显上移并进入讲台区停留，记为“疑似学生上台”事件并作为上台分享的画面证据；出生在讲台区的轨迹视为教师，巡视后返回不误报；前排学生起立擦过讲台区边界但中心未上移不计数。机位看不到讲台或检出太稀疏时该信号为零、活动判定保持中性，不会反向误导。
 
 ## 英语课支持
 
@@ -67,6 +70,10 @@ python server.py
 活动段（教师授课/上台分享/自主学习/小组讨论/随堂测试）由 `pipeline/activity.py` 判定：先从教师转写抽取指令事件（活动类型、预计时长、结束指令，带否定/将来时/回顾语境防护），再以 5 秒窗口融合多类证据打分，最后用带转移惩罚的状态机解码。证据包括教师/学生语音与学生碎语密度、伏案比例、讲台区人数与站立人数，以及两类新增信号：声学特征（`pipeline/acoustic.py`，持续中低能量嗡嗡声与“有声但转不出来”的部分指向多人低声讨论，区分讨论与静默类活动）和不同学生说话人数（CAM++ 学生段子聚类，区分一名学生上台讲与多名学生轮替讨论；log-mel 回退时无此信号、保持中性）。活动状态持续到结束指令或新指令，教师巡视指导、提醒时间等插话不会切碎活动段；“独立完成练习”判自主学习而非随堂测试，“请看黑板”不判上台分享。报告 payload 的 `meta.instruction_events` 与 `meta.activity_confidence` 记录指令证据与每段置信度，低置信段在原因中标注需复核；`meta.activity_windows` / `meta.acoustic_windows` 落盘窗口级特征，供后续训练与评估。
 
 可选配置语义模型（见参数表 `CLASSROOM_LLM_*`）用大模型语义抽取指令事件，适合指令说法多变的课堂；默认关闭，纯本地规则运行。开启后与规则事件取并集（重复事件互证加成，语义模型独有事件强度封顶），且每条事件的证据原话会与转写核对，对不上的丢弃，防止幻觉指令进入判定。
+
+## 小模型三路投票（1G 内）
+
+在 1G 模型预算内不用通用大模型，改用小模型组合补规则短板（`pipeline/small_models.py`，经本地 Ollama 调用）：bge-small-zh 语义向量把每句教师话与各活动原型说法做相似度匹配，补规则词表漏掉的变体说法；Qwen3-0.6B 只对单句候选做六选一分类（输出格式锁死），不通读转写自由抽取。判定三路投票：语义与规则同活动命中则规则事件互证加成；语义与 0.6B 一致且规则未命中才新增指令事件（强度低于规则强指令）；单路命中只记入 `meta.small_model_candidates` 供复核，不进状态机。将来时/讲规则/否定/回顾语境与规则同口径防护。英语课无中文语义模型，改以宽松触发词圈候选、0.6B 分类确认。Ollama 未装、模型未拉或超时自动回退纯规则；`meta.small_models` 记录每节课的投票统计。视觉大模型裁决低置信段不在 1G 预算内做（该档位视觉模型中文与远景细节不足），画面侧预算花在姿态模型升 s 档。
 
 ## 标注闭环与评估
 

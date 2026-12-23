@@ -8,7 +8,7 @@
   CLASSROOM_WHISPER_MODEL   faster-whisper 模型名或本地目录（默认 medium）
   CLASSROOM_WHISPER_DEVICE  cuda / cpu（默认 cuda，失败自动回退 cpu）
   CLASSROOM_WHISPER_COMPUTE int8_float16 / float16 / int8（默认 int8_float16）
-  CLASSROOM_YOLO_MODEL      yolo11n-pose / yolo11s-pose（默认 yolo11n-pose）
+  CLASSROOM_YOLO_MODEL      yolo11s-pose / yolo11n-pose（默认 yolo11s-pose，约20MB；文件缺失且有 n 模型时自动回退 n）
   CLASSROOM_YOLO_IMGSZ      画面推理边长（默认 960，远景课堂建议 1280）
   CLASSROOM_YOLO_CONF       检测置信度（默认 0.25，远景课堂漏检多时可再降）
   CLASSROOM_FRAME_FPS       抽帧帧率（默认 1）
@@ -16,6 +16,9 @@
   CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 4）
   CLASSROOM_TEACHER_ZONE    讲台/教师区 y 边界（画面高度比例，默认自动估计）
   CLASSROOM_LLM_BASE_URL/MODEL/API_KEY  可选语义模型（OpenAI 兼容）抽取活动指令，默认关闭
+  CLASSROOM_SMALL_MODELS    1G 内小模型组合（本地 Ollama：bge 语义匹配+Qwen3-0.6B 候选验证）默认 1，Ollama 不可用自动回退纯规则
+  CLASSROOM_OLLAMA_URL      Ollama 地址（默认 http://127.0.0.1:11434）
+  CLASSROOM_SMALL_EMBED_MODEL / CLASSROOM_SMALL_CHAT_MODEL  小模型名覆盖
 """
 import os
 
@@ -58,7 +61,7 @@ WHISPER_COMPUTE = _env("CLASSROOM_WHISPER_COMPUTE", "int8_float16")
 WHISPER_BEAM = _env_int("CLASSROOM_WHISPER_BEAM", 5)
 
 # ---- 画面 ----
-YOLO_MODEL = _env("CLASSROOM_YOLO_MODEL", "yolo11n-pose")
+YOLO_MODEL = _env("CLASSROOM_YOLO_MODEL", "yolo11s-pose")
 YOLO_IMGSZ = _env_int("CLASSROOM_YOLO_IMGSZ", 960)
 YOLO_CONF = _env_float("CLASSROOM_YOLO_CONF", 0.25)
 FRAME_FPS = _env_int("CLASSROOM_FRAME_FPS", 1)

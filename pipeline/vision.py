@@ -29,9 +29,52 @@ WIN = 2.0
 _ZONE_FALLBACK = 0.32
 
 
+_EFFECTIVE_MODEL = None
+
+
+def effective_model():
+    return _EFFECTIVE_MODEL or C.YOLO_MODEL
+
+
+def _fallback_n():
+    """默认 s 模型文件缺失但旧 n 模型在时回退 n，不让升级默认值
+    把已有部署打挂；报告 meta 会如实记录实际用的模型。"""
+    global _EFFECTIVE_MODEL
+    if C.YOLO_MODEL == "yolo11n-pose":
+        return None
+    n_onnx = os.path.join(C.MODELS, "weights", "yolo11n-pose.onnx")
+    if os.path.exists(n_onnx):
+        print(f"[vision] {C.YOLO_MODEL} 模型文件缺失，回退 yolo11n-pose；"
+              "按 README 下载 s 模型可获得更好检出")
+        _EFFECTIVE_MODEL = "yolo11n-pose"
+        return n_onnx
+    return None
+
+
+def _download_pt(pt):
+    """从 Ultralytics 官方发布下载 pt 权重（s 约 20MB）。"""
+    if os.environ.get("CLASSROOM_YOLO_DOWNLOAD", "1") != "1":
+        return False
+    import urllib.request
+    url = ("https://github.com/ultralytics/assets/releases/download/"
+           f"v8.3.0/{C.YOLO_MODEL}.pt")
+    try:
+        os.makedirs(os.path.dirname(pt), exist_ok=True)
+        print(f"[vision] 下载 {C.YOLO_MODEL}.pt …")
+        tmp = pt + ".part"
+        urllib.request.urlretrieve(url, tmp)
+        os.replace(tmp, pt)
+        return True
+    except Exception as e:
+        print(f"[vision] {C.YOLO_MODEL}.pt 下载失败: {e}")
+        return False
+
+
 def ensure_onnx():
     """pt → onnx 导出（torch 仅在此使用）。onnx 输入尺寸与配置不一致时
-    自动重导出，不让改 CLASSROOM_YOLO_IMGSZ 的用户陷入手动删文件死胡同。"""
+    自动重导出，不让改 CLASSROOM_YOLO_IMGSZ 的用户陷入手动删文件死胡同。
+    默认 s 模型缺失时先尝试官方下载+导出，仍不可用则回退已有 n 模型。"""
+    global _EFFECTIVE_MODEL
     onnx = C.yolo_onnx_path()
     if os.path.exists(onnx):
         try:
@@ -43,17 +86,30 @@ def ensure_onnx():
                       "不一致，重新导出")
                 os.remove(onnx)
             else:
+                _EFFECTIVE_MODEL = C.YOLO_MODEL
                 return onnx
         except Exception:
+            _EFFECTIVE_MODEL = C.YOLO_MODEL
             return onnx
     pt = C.yolo_pt_path()
     if not os.path.exists(pt):
-        raise FileNotFoundError(
-            f"YOLO 模型缺失：{pt}\n请按 README 下载 {C.YOLO_MODEL}.pt 后重试，"
-            f"或用 CLASSROOM_YOLO_MODEL 指向已有模型。")
-    from ultralytics import YOLO
-    YOLO(pt).export(format="onnx", imgsz=C.YOLO_IMGSZ, opset=13, simplify=True)
-    return onnx
+        _download_pt(pt)
+    if os.path.exists(pt):
+        try:
+            from ultralytics import YOLO
+            YOLO(pt).export(format="onnx", imgsz=C.YOLO_IMGSZ, opset=13,
+                            simplify=True)
+            _EFFECTIVE_MODEL = C.YOLO_MODEL
+            return onnx
+        except Exception as e:
+            print(f"[vision] {C.YOLO_MODEL} 导出 onnx 失败（{e}），"
+                  "可 pip install ultralytics 后重试")
+    fallback = _fallback_n()
+    if fallback:
+        return fallback
+    raise FileNotFoundError(
+        f"YOLO 模型缺失：{pt}\n请按 README 下载 {C.YOLO_MODEL}.pt 并导出 onnx，"
+        f"或用 CLASSROOM_YOLO_MODEL 指向已有模型（如 yolo11n-pose）。")
 
 
 _SESSION_CACHE = {}
@@ -630,7 +686,7 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
     all_events = sorted(all_events + podium_events,
                         key=lambda e: (e['start'], e['kind']))
     data = {"dur": dur, "win": WIN, "windows": windows, "ep": ep,
-            "model": C.YOLO_MODEL, "imgsz": size, "conf": conf,
+            "model": effective_model(), "imgsz": size, "conf": conf,
             "teacher_zone_y": round(zone_y / img_h, 3), "zone_auto": zone_auto,
             "podium_events": podium_events,
             "behavior_events": all_events}

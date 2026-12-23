@@ -543,6 +543,121 @@ def _merge_events(rule_events, llm_events):
     return merged, 'llm+rules'
 
 
+# ---------------- 1G 内小模型组合（三路投票补指令） ----------------
+
+_SMALL_KEY2ACT = {'stage': STAGE, 'self': SELF, 'discuss': DISCUSS,
+                  'test': TEST}
+# 英语课无中文语义模型：宽松触发词圈候选，0.6B 分类确认（两信号一致）
+_EN_CANDIDATE = re.compile(
+    r'\b(discuss|partner|group|pair|own|yourself|present|share|show|front|'
+    r'board|quiz|test|listen|read|write|think|talk|check|answer)\b', re.I)
+
+
+def _small_guarded(text, act, lang):
+    """小模型候选的语境防护（与规则同口径的简化版）：将来时/讲规则/
+    否定/回顾不构成正在组织的活动。"""
+    if lang == 'en':
+        return bool(re.search(_EN_GUARD, text, re.I))
+    if re.search(_ZH_RULE_GUARD, text):
+        return True
+    if re.search(_ZH_GUARD, text) and not re.search(_ZH_NOW, text):
+        return True
+    if act == DISCUSS and re.search(_ZH_NEG_DISCUSS, text):
+        return True
+    if act == SELF and re.search(_ZH_NEG_SELF, text):
+        return True
+    if re.search(r'(通过|刚才|刚刚|已经).{0,12}(讨论|探讨|交流|测试|分享|展示)',
+                 text):
+        return True
+    if act == DISCUSS and re.search(r'(我们|咱们)(来|一起)(讨论|交流)', text) \
+            and not re.search(r'小组|同桌|分组', text):
+        return True
+    return False
+
+
+def augment_small_model_events(rows, dual, lang, rule_events, meta):
+    """规则 + bge 语义 + Qwen3-0.6B 三路投票补指令事件。
+
+    - 语义与规则同活动命中 → 规则事件强度小幅加成（双来源互证）；
+    - 语义与 0.6B 分类一致且规则未命中 → 新增事件（强度 1.15，
+      低于规则强指令）；英语课以触发词+0.6B 一致为准；
+    - 单路命中只记 meta['small_model_candidates'] 供复核，不进状态机；
+    - Ollama/模型不可用时原样返回规则事件。
+    """
+    from pipeline import small_models as SM
+    stats = {'enabled': SM.enabled(), 'semantic': False, 'chat_calls': 0,
+             'candidates': 0, 'added': 0, 'boosted': 0}
+    meta['small_models'] = stats
+    meta['small_model_candidates'] = []
+    if not stats['enabled']:
+        return rule_events
+    utts = [u for u in _teacher_utterances(rows, dual)
+            if u['is_teacher'] and len(u['text'].strip()) >= 4]
+    if not utts:
+        return rule_events
+    candidates = []  # (utt, act or None, sim or None)
+    if lang == 'zh':
+        votes = SM.semantic_votes([u['text'] for u in utts])
+        if votes is None:
+            print('[activity] 小模型语义投票不可用（Ollama 未装或模型未拉），'
+                  '回退纯规则；安装见 README 小模型一节')
+            return rule_events
+        stats['semantic'] = True
+        for u, v in zip(utts, votes):
+            if v and v['sim'] >= 0.60 and v['margin'] >= 0.04:
+                candidates.append((u, _SMALL_KEY2ACT[v['act']], v['sim']))
+        candidates.sort(key=lambda c: -c[2])
+    else:
+        for u in utts:
+            if _EN_CANDIDATE.search(u['text']):
+                candidates.append((u, None, None))
+    events = [dict(e) for e in rule_events]
+    for u, act, sim in candidates:
+        if act is not None and _small_guarded(u['text'], act, lang):
+            continue
+        # 规则已命中同活动（45s 内）：语义互证加成，不重复建事件
+        dup = None
+        if act is not None:
+            for e in events:
+                if e['kind'] == 'start' and e.get('act') == act \
+                        and abs(e['start'] - u['start']) < 45:
+                    dup = e
+                    break
+        if dup is not None:
+            dup['strength'] = min(1.6, dup['strength'] + 0.1)
+            stats['boosted'] += 1
+            continue
+        if stats['chat_calls'] >= 30:
+            break
+        stats['candidates'] += 1
+        stats['chat_calls'] += 1
+        label = SM.classify_candidate(u['text'])
+        chat_act = _NAME2ACT.get(label) if label else None
+        agree = chat_act in (STAGE, SELF, DISCUSS, TEST) and \
+            (act is None or chat_act == act)
+        if agree and not _small_guarded(u['text'], chat_act, lang):
+            if any(e['kind'] == 'start' and e.get('act') == chat_act
+                   and abs(e['start'] - u['start']) < 60 for e in events):
+                continue
+            events.append({
+                'start': u['start'], 'end': u['end'], 'act': chat_act,
+                'kind': 'start', 'strength': 1.15,
+                'expected': _parse_duration(u['text'], lang),
+                'text': _clause(u['text'], 0), 'queued_from': None,
+                'source': 'small-models'})
+            stats['added'] += 1
+        elif len(meta['small_model_candidates']) < 20:
+            meta['small_model_candidates'].append({
+                'start': round(u['start'], 1), 'text': u['text'][:60],
+                'semantic_act': ACT_NAME.get(act) if act else None,
+                'semantic_sim': sim, 'chat_label': label})
+    events.sort(key=lambda e: e['start'])
+    if stats['added'] or stats['boosted']:
+        print(f"[activity] 小模型投票：新增指令 {stats['added']} 条，"
+              f"互证加成 {stats['boosted']} 条")
+    return events
+
+
 # ---------------- 窗口证据与状态机解码 ----------------
 
 def _window_features(rows, windows, a, b, unknown=frozenset(),
@@ -805,7 +920,12 @@ def build_acts(rows, windows, dur, meta=None):
     if dur <= 0:
         return [[0.0, 0.0, OTHER, '时长为零，需回放确认']]
     rule_events = extract_instruction_events(rows, dual, lang)
+    rule_events = augment_small_model_events(rows, dual, lang,
+                                             rule_events, meta)
     events, source = _merge_events(rule_events, _llm_events(rows, dur))
+    sm = meta.get('small_models') or {}
+    if sm.get('added') or sm.get('boosted'):
+        source += '+small'
     meta['instruction_events'] = [
         {k: e[k] for k in ('start', 'end', 'act', 'kind', 'strength',
                            'expected', 'text')} for e in events]
