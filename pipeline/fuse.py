@@ -191,6 +191,8 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
             'n_teacher': n_t,
             'n_student': len(rows) - n_t,
             'voiceprint_trusted': trust,
+            'student_speakers': (speaker_info or {}).get(
+                'student_speakers') or [],
             'speaker_unknown': [i for i, cl in enumerate(clusters)
                                 if cl == -1 and not rows[i][3]]}
     return rows, meta
@@ -311,6 +313,11 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
         'dur': round(dur, 2),
         'rows': rows,
         'acts': acts,
+        # 原始预测单独留存：报告页修订只改 acts，acts_original 不动，
+        # 两者差异就是标注数据（评估见 evaluate.py）。服务端保存修订
+        # 时以库中 acts_original 为准，客户端改不动它。
+        'acts_original': [list(a) for a in acts],
+        'revision': {'count': 0},
         'labels': LABELS,
         'notes': [],
         'title': name.rsplit('.', 1)[0],
@@ -333,5 +340,9 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
             'instruction_events': meta.get('instruction_events', []),
             'activity_confidence': meta.get('activity_confidence', []),
             'activity_source': meta.get('activity_source', 'rules'),
+            # 窗口级特征随报告落盘：修订后可直接作训练/评估样本
+            'activity_windows': meta.get('activity_windows', []),
+            'acoustic_windows': meta.get('acoustic') or [],
+            'student_speakers': meta.get('student_speakers', []),
         },
     }

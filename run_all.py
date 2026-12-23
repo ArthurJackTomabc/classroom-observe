@@ -272,6 +272,14 @@ def run(video_path, attach_media=True, progress=None):
                       "leg_visible_windows": sum(bool(w.get("legs_visible")) for w in windows),
                       "sampled_windows": sum(bool(w.get("sampled_frames")) for w in windows)}
 
+    # 5.5 声学窗口特征（能量/嗡嗡声，区分讨论与静默类活动；失败中性降级）
+    try:
+        from pipeline import acoustic
+        meta['acoustic'] = acoustic.analyze_wav(wav, dur)
+    except Exception as e:
+        print(f"[run] 声学特征跳过: {e}")
+        meta['acoustic'] = None
+
     # 6. 融合 → payload
     stage('融合报告', 95, 5)(0.5)
     acts = fuse.build_acts(rows, windows, dur, meta)

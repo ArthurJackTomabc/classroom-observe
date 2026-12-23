@@ -12,7 +12,10 @@ v3 改进（师生判定准确性，修复“教师独白被标成学生”的�
   teacher_ratio / margin，供报告与融合层决定是否信任。
 
 接口保持兼容：assign_speakers(wav, segs) → clusters（教师=0）。
-assign_speakers_ex → (clusters, teacher, info)。
+assign_speakers_ex → (clusters, teacher, info)。info 另带
+student_speakers：学生段的子聚类编号（与 segs 对齐，-1=未知/教师），
+供活动识别区分“一名学生上台讲”与“多名学生讨论”；仅 CAM++ 后端
+产出，log-mel 嵌入没有说话人区分度时全为 -1（中性，不误导打分）。
 """
 import time
 
@@ -269,6 +272,42 @@ def _pick_teacher(segs, valid, labels, unsure, dur):
     return ranked[0]
 
 
+def _student_subclusters(X, valid, labels, unsure, teacher_raw, segs, backend):
+    """学生段声纹子聚类 → 与 segs 对齐的编号列表（-1=未知/教师/噪声）。
+
+    阈值取保守侧（宁可把两名学生并成一个，也不要把同一名学生的
+    不同段拆成多人——后者会把上台分享误报成小组讨论）。总时长太短
+    的簇视为嵌入噪声，不计数。仅 CAM++ 嵌入有说话人区分度。
+    """
+    out = [-1] * len(segs)
+    if backend != 'campp':
+        return out
+    pts = [j for j, i in enumerate(valid)
+           if not unsure[j] and int(labels[j]) != teacher_raw
+           and segs[i][1] - segs[i][0] >= 1.2]
+    if len(pts) < 6:
+        return out
+    try:
+        from sklearn.cluster import AgglomerativeClustering
+        sub = AgglomerativeClustering(
+            n_clusters=None, distance_threshold=0.8,
+            metric='cosine', linkage='average').fit_predict(X[pts])
+    except Exception as e:
+        print(f"[speaker] 学生子聚类失败，跳过: {e}")
+        return out
+    dur = {}
+    for j, k in zip(pts, sub):
+        i = valid[j]
+        dur[int(k)] = dur.get(int(k), 0.0) + (segs[i][1] - segs[i][0])
+    keep = [k for k, d in sorted(dur.items(), key=lambda p: -p[1])
+            if d >= 3.0][:12]
+    remap = {k: n for n, k in enumerate(keep)}
+    for j, k in zip(pts, sub):
+        if int(k) in remap:
+            out[valid[j]] = remap[int(k)]
+    return out
+
+
 def assign_speakers_ex(wav_path, segs, n_clusters=2):
     """→ (clusters, teacher, info)。clusters 与 segs 对齐，教师=0，-1=无法判定。"""
     t0 = time.time()
@@ -352,13 +391,18 @@ def assign_speakers_ex(wav_path, segs, n_clusters=2):
         if best is not None:
             clusters[i] = clusters[best[1]]
     teacher_ratio = dur[teacher_raw] / max(sum(dur.values()), 1e-9)
+    student_speakers = _student_subclusters(
+        X, valid, labels, unsure, teacher_raw, segs, backend)
+    n_student_speakers = len({k for k in student_speakers if k >= 0})
     print(f"[speaker] {len(valid)}/{len(segs)} 段有效, 后端 {backend}, "
           f"待核 {int(unsure.sum())}, 簇时长 {dur}, 教师占比 {teacher_ratio:.2f}, "
-          f"耗时 {time.time() - t0:.1f}s")
+          f"学生子簇 {n_student_speakers}, 耗时 {time.time() - t0:.1f}s")
     return clusters, 0, {"backend": backend, "valid": len(valid),
                          "teacher_ratio": round(teacher_ratio, 3),
                          "unsure": int(unsure.sum()), "dur": dur,
-                         "cluster_sep": round(sep, 3)}
+                         "cluster_sep": round(sep, 3),
+                         "student_speakers": student_speakers,
+                         "n_student_speakers": n_student_speakers}
 
 
 def assign_speakers(wav_path, segs, n_clusters=2):

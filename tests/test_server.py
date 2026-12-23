@@ -122,7 +122,49 @@ def test_delete_report_and_job():
             server.TASKS.clear()
 
 
+def test_revision_preserves_original():
+    # 标注闭环：修订保存后原始预测留存、差异落盘，客户端改不动基准
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        reports, media = root / 'reports', root / 'media'
+        reports.mkdir(); media.mkdir()
+        orig_acts = [[0, 60, 0, '授课'], [60, 120, 2, '自主']]
+        payload = {'online_id': 'abc', 'online_version': 0, 'name': 'l.mp4',
+                   'src': 'media/l.mp4', 'dur': 120, 'rows': [],
+                   'acts': [list(a) for a in orig_acts],
+                   'acts_original': [list(a) for a in orig_acts],
+                   'revision': {'count': 0},
+                   'labels': [], 'notes': [], 'title': 't'}
+        (reports / 'abc.json').write_text(json.dumps(payload), encoding='utf-8')
+        with patch.object(server, 'REPORTS', str(reports)), \
+             patch.object(server, 'MEDIA', str(media)), \
+             patch.object(build_report, 'REPORTS', str(reports)):
+            client = TestClient(server.app)
+            revised = dict(payload)
+            revised['acts'] = [[0, 60, 0, '授课'], [60, 90, 3, '讨论'],
+                               [90, 120, 2, '自主']]
+            revised['acts_original'] = [[0, 120, 3, '伪造基准']]  # 应被忽略
+            r = client.put('/video/api/reports/abc', json=revised)
+            assert r.status_code == 200, r.text
+            saved = json.loads((reports / 'abc.json').read_text(encoding='utf-8'))
+            assert saved['acts_original'] == orig_acts, saved
+            assert saved['revision']['count'] == 1, saved
+            assert saved['revision']['diff']['changed_seconds'] == 30, saved
+            assert saved['revision']['diff']['confusion'] == {
+                '自主学习->小组讨论': 30.0}, saved
+            # 第二次修订：基准仍是原始预测，计数累加
+            revised2 = dict(saved)
+            revised2['acts'] = [[0, 120, 0, '全授课']]
+            r = client.put('/video/api/reports/abc', json=revised2)
+            assert r.status_code == 200, r.text
+            saved2 = json.loads((reports / 'abc.json').read_text(encoding='utf-8'))
+            assert saved2['acts_original'] == orig_acts, saved2
+            assert saved2['revision']['count'] == 2, saved2
+            assert saved2['revision']['diff']['changed_seconds'] == 60, saved2
+
+
 if __name__ == '__main__':
     test_report_save_and_range()
     test_delete_report_and_job()
+    test_revision_preserves_original()
     print('ALL PASS')

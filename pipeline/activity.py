@@ -372,8 +372,53 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
 
 # ---------------- 可选语义模型抽取（OpenAI 兼容接口，默认关闭） ----------------
 
-def _parse_llm_events(raw, dur):
-    """解析语义模型返回的 JSON 事件并校验，非法条目丢弃。"""
+def _norm_text(text):
+    return re.sub(r'[^0-9a-z\u4e00-\u9fff]', '', str(text or '').lower())
+
+
+def _evidence_ok(evidence, rows, start, end):
+    """校验 LLM 给的证据原话确实出现在 claimed 时间附近的转写里。
+
+    语义模型可能编造指令或把时间报到几分钟外；证据对不上转写的
+    事件一律不采信。允许标点/空格差异与轻微转写差异（字符二元组
+    相似度），但不接受改写概括。
+    """
+    ev = _norm_text(evidence)
+    if len(ev) < 3 or not rows:
+        return False
+    cand = [_norm_text(r[2]) for r in rows
+            if r[1] >= start - 120 and r[0] <= end + 120 and r[2]]
+    if not cand:
+        return False
+    joined = ''.join(cand)
+    if ev in joined:
+        return True
+    if len(ev) < 4:
+        return False  # 短证据（如“时间到”）只接受逐字命中
+    def bigrams(s):
+        return {s[i:i + 2] for i in range(len(s) - 1)}
+    ev_bg = bigrams(ev)
+    if not ev_bg:
+        return False
+    for c in cand:
+        if len(c) < 4:
+            continue
+        c_bg = bigrams(c)
+        dice = 2 * len(ev_bg & c_bg) / (len(ev_bg) + len(c_bg))
+        # 证据是整句摘录时与单行转写的 Dice 会被行长稀释，
+        # 用证据被覆盖的比例兜底：≥70% 的证据二元组出现在该行
+        cover = len(ev_bg & c_bg) / len(ev_bg)
+        if dice >= 0.6 or cover >= 0.7:
+            return True
+    return False
+
+
+def _parse_llm_events(raw, dur, rows=None):
+    """解析语义模型返回的 JSON 事件并校验，非法条目丢弃。
+
+    rows 给定时逐条校验 evidence 原话（见 _evidence_ok），
+    校验不过的事件丢弃并计数打印，不让幻觉指令进入状态机。
+    """
     if not raw:
         return []
     m = re.search(r'\[.*\]', raw, re.S)
@@ -407,11 +452,19 @@ def _parse_llm_events(raw, dur):
             return x if x == x and abs(x) != float('inf') else default
         exp = _num(it.get('expected_seconds'))
         conf = _num(it.get('confidence', 1.0), 1.0)
+        evidence = str(it.get('evidence', ''))[:120]
+        verified = True
+        if rows is not None:
+            verified = _evidence_ok(evidence, rows, start, end)
+            if not verified:
+                print(f"[activity] LLM 事件证据对不上转写，丢弃: "
+                      f"{kind}@{start:.0f}s {evidence[:40]!r}")
+                continue
         out.append({'start': start, 'end': min(end, dur),
                     'act': act if kind == 'start' else None, 'kind': kind,
                     'strength': max(0.3, min(1.6, conf * 1.4)),
                     'expected': max(10.0, min(1800.0, exp)) if exp else None,
-                    'text': str(it.get('evidence', ''))[:120],
+                    'text': evidence, 'verified': verified,
                     'queued_from': None})
     return out
 
@@ -433,7 +486,8 @@ def _llm_events(rows, dur):
         '只输出 JSON 数组，不要解释。每项字段：start（指令开始秒）, end（指令结束秒）, '
         'activity（上台分享/自主学习/小组讨论/随堂测试）, kind（start 或 end，'
         'end 表示活动结束指令）, expected_seconds（教师提到的预计时长秒数，没有则 null）, '
-        'confidence（0-1）, evidence（原话摘录）。'
+        'confidence（0-1）, evidence（教师原话逐字摘录，不要改写概括，'
+        '系统会与转写逐字核对，对不上的事件会被丢弃）。'
         '注意区分：独立完成练习是自主学习不是测试；限时答题/不许交流是随堂测试；'
         '请看黑板是授课不是上台分享；提到下节课/考试规则/假设情形不算正在组织的活动；'
         '“先独立思考然后小组讨论”是两个先后事件。\n\n' + '\n'.join(lines))
@@ -451,19 +505,39 @@ def _llm_events(rows, dur):
     except Exception as e:
         print(f'[activity] 语义模型抽取失败，回退规则: {e}')
         return None
-    events = _parse_llm_events(raw, dur)
+    events = _parse_llm_events(raw, dur, rows=rows)
     return events or None
 
 
 def _merge_events(rule_events, llm_events):
-    """语义模型事件优先；规则事件中与其不冲突的结束事件保留。"""
+    """规则与语义模型事件取并集（旧版 LLM 一有结果就丢弃规则开始
+    指令，LLM 漏抽的活动会整段消失）。
+
+    同活动、时间接近（30s 内）的事件视为同一指令：保留规则事件的
+    时间与原话（确定性来源），强度取两者较高再小幅加成（双来源
+    互证）；LLM 独有事件保留但强度封顶 1.25，低于规则强指令，
+    避免单个语义判断压过明确的规则证据。
+    """
     if not llm_events:
         return rule_events, 'rules'
-    merged = list(llm_events)
-    for e in rule_events:
-        if e['kind'] == 'end' and not any(
-                m['kind'] == 'end' and abs(m['start'] - e['start']) < 20
-                for m in merged):
+    merged = [dict(e) for e in rule_events]
+    for e in llm_events:
+        dup = None
+        for m in merged:
+            if m['kind'] != e['kind'] or abs(m['start'] - e['start']) >= 30:
+                continue
+            if e['kind'] == 'start' and m.get('act') != e.get('act'):
+                continue
+            dup = m
+            break
+        if dup is not None:
+            dup['strength'] = min(1.6, max(dup['strength'],
+                                           e['strength']) + 0.15)
+            if dup.get('expected') is None and e.get('expected'):
+                dup['expected'] = e['expected']
+        else:
+            e = dict(e)
+            e['strength'] = min(e['strength'], 1.25)
             merged.append(e)
     merged.sort(key=lambda e: e['start'])
     return merged, 'llm+rules'
@@ -471,7 +545,8 @@ def _merge_events(rule_events, llm_events):
 
 # ---------------- 窗口证据与状态机解码 ----------------
 
-def _window_features(rows, windows, a, b, unknown=frozenset()):
+def _window_features(rows, windows, a, b, unknown=frozenset(),
+                     acoustic=None, student_speakers=None):
     span = max(b - a, 1e-6)
     t_speech = s_speech = 0.0
     stu_segs, stu_short, t_segs = 0, 0, 0
@@ -488,6 +563,34 @@ def _window_features(rows, windows, a, b, unknown=frozenset()):
             stu_segs += 1
             if r[1] - r[0] <= 6:
                 stu_short += 1
+    # 不同学生说话人数：5 秒窗口太短装不下轮替，扩到 ±7.5s 看子簇分布。
+    # 一名学生持续讲（上台）vs 多名学生轮替（讨论）靠这个区分；
+    # 无子聚类数据（log-mel 回退/旧报告）时为 0，打分保持中性。
+    stu_speakers, stu_dominant = 0, 0.0
+    if student_speakers:
+        by_speaker = {}
+        for i, r in enumerate(rows):
+            if r[3] or i in unknown or i >= len(student_speakers):
+                continue
+            k = student_speakers[i]
+            if k is None or k < 0:
+                continue
+            ov = min(r[1], b + 7.5) - max(r[0], a - 7.5)
+            if ov > 0:
+                by_speaker[k] = by_speaker.get(k, 0.0) + ov
+        if by_speaker:
+            stu_speakers = len(by_speaker)
+            stu_dominant = max(by_speaker.values()) / sum(by_speaker.values())
+    # 声学证据：有声但 ASR 没归属到任何人的部分，多半是转不出来的
+    # 多人低声交谈；murmur_excess 是“中低能量持续声”扣掉清晰发言后
+    # 的部分。无声学数据时全为 0，打分与旧版一致。
+    ac_active = ac_murmur = ac_loud = 0.0
+    if acoustic:
+        ac_active = float(acoustic.get('active_ratio') or 0.0)
+        ac_murmur = float(acoustic.get('murmur_ratio') or 0.0)
+        ac_loud = float(acoustic.get('loud_ratio') or 0.0)
+    teacher_ratio = min(t_speech / span, 1.0)
+    student_ratio = min(s_speech / span, 1.0)
     ws = [w for w in windows if a - 2 <= w.get('t0', 0) < b]
 
     def med(key, default=0.0):
@@ -495,11 +598,19 @@ def _window_features(rows, windows, a, b, unknown=frozenset()):
         return vals[len(vals) // 2] if vals else default
 
     return {
-        'teacher_ratio': min(t_speech / span, 1.0),
-        'student_ratio': min(s_speech / span, 1.0),
+        'teacher_ratio': teacher_ratio,
+        'student_ratio': student_ratio,
         'stu_segs': stu_segs,
         't_segs': t_segs,
         'stu_short_ratio': stu_short / stu_segs if stu_segs else 0.0,
+        'stu_speakers': stu_speakers,
+        'stu_dominant': round(stu_dominant, 3),
+        'ac_active': ac_active,
+        'ac_murmur': ac_murmur,
+        'ac_loud': ac_loud,
+        'murmur_excess': round(ac_murmur * (1.0 - ac_loud), 3),
+        'untranscribed': round(max(
+            0.0, ac_active - teacher_ratio - student_ratio), 3),
         'silence': max(0.0, 1.0 - (t_speech + s_speech) / span),
         'write_ratio': med('write_ratio'),
         'handup_ratio': med('handup_ratio'),
@@ -589,6 +700,24 @@ def _emission(f, priors):
                + (0.9 if f['cut'] < 0.5 else 0.0)
                - 1.5 * f['teacher_ratio'] - 1.5 * f['student_ratio'],
     }
+    # 声学 + 不同学生说话人数证据（无数据时全为 0，与旧版打分一致）：
+    # 持续中低能量嗡嗡声 + 有声但转不出来 → 多人低声讨论；
+    # ≥3 名不同学生轮替 → 讨论而非上台；只有 1 名学生持续讲 → 上台。
+    murmur = f.get('murmur_excess', 0.0)
+    untranscribed = min(f.get('untranscribed', 0.0), 0.8)
+    n_speakers = f.get('stu_speakers', 0)
+    scores[DISCUSS] += 1.5 * murmur + 1.1 * untranscribed
+    scores[STAGE] -= 0.8 * murmur
+    scores[SELF] -= 1.1 * murmur + 0.7 * untranscribed
+    scores[TEST] -= 1.3 * murmur + 0.9 * untranscribed
+    scores[OTHER] -= 0.8 * murmur
+    if n_speakers >= 3:
+        scores[DISCUSS] += 0.9
+        scores[STAGE] -= 0.9
+    elif n_speakers == 2:
+        scores[DISCUSS] += 0.45
+    elif n_speakers == 1 and f['student_ratio'] > 0.3:
+        scores[STAGE] += 0.5
     for s in STATES:
         scores[s] += priors.get(s, 0.0)
     return scores
@@ -634,8 +763,15 @@ def _reason(act, a, b, feats_list, events):
         parts.append(f"学生持续发言占比 {avg('student_ratio') * 100:.0f}%")
         if avg('n_teacher_zone') >= 1.5:
             parts.append('讲台区多人')
+        if max((f.get('stu_speakers', 0) for f in feats_list), default=0) == 1:
+            parts.append('单一学生持续发言')
     elif act == DISCUSS:
         parts.append(f"学生碎语 {sum(f['stu_segs'] for f in feats_list)} 段")
+        n_spk = max((f.get('stu_speakers', 0) for f in feats_list), default=0)
+        if n_spk >= 2:
+            parts.append(f"{n_spk} 名学生轮替发言")
+        if avg('murmur_excess') >= 0.35:
+            parts.append('持续低声交谈声')
     elif act in (SELF, TEST):
         parts.append(f"伏案比例 {avg('write_ratio') * 100:.0f}%")
         parts.append(f"静默占比 {avg('silence') * 100:.0f}%")
@@ -659,14 +795,22 @@ def build_acts(rows, windows, dur, meta=None):
     meta['activity_source'] = source
 
     unknown = frozenset((meta or {}).get('speaker_unknown') or [])
+    acoustic = meta.get('acoustic') or []
+    student_speakers = meta.get('student_speakers') or []
     n_win = max(1, int(dur // WIN) + (1 if dur % WIN else 0))
     feats, emissions = [], []
     for i in range(n_win):
         a, b = i * WIN, min((i + 1) * WIN, dur)
-        f = _window_features(rows, windows or [], a, b, unknown)
+        ac = acoustic[i] if i < len(acoustic) else None
+        f = _window_features(rows, windows or [], a, b, unknown,
+                             acoustic=ac, student_speakers=student_speakers)
         priors, _ = _instruction_priors(events, (a + b) / 2)
         feats.append(f)
         emissions.append(_emission(f, priors))
+    # 窗口特征落盘进报告：人工修订后可直接当训练样本，不必重跑管线
+    meta['activity_windows'] = [
+        {k: (round(v, 3) if isinstance(v, float) else v)
+         for k, v in f.items()} for f in feats]
     seq = _viterbi(emissions)
 
     # 窗口序列 → 段；<10s 碎段并入相邻更长段

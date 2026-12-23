@@ -113,11 +113,62 @@ def test_pick_teacher_cue_tiebreak():
                                  {0: 60.0, 1: 200.0}) == 1
 
 
+def test_student_subclusters():
+    # 合成嵌入：教师 1 簇 + 2 名学生各 4 段（簇内近、簇间远）
+    rng = np.random.RandomState(0)
+    centers = [np.eye(8)[0], np.eye(8)[1], np.eye(8)[2]]
+    X, valid, labels, segs = [], [], [], []
+    t = 0
+    for cluster in range(3):
+        for _ in range(4):
+            v = centers[cluster] + rng.randn(8) * 0.05
+            X.append(v / np.linalg.norm(v))
+            valid.append(len(segs))
+            labels.append(cluster)
+            segs.append([t, t + 4, "x"])
+            t += 5
+    unsure = np.zeros(len(valid), dtype=bool)
+    out = speaker._student_subclusters(
+        np.stack(X), valid, labels, unsure, 0, segs, 'campp')
+    assert out[:4] == [-1] * 4, out            # 教师段不编号
+    assert len({k for k in out[4:] if k >= 0}) == 2, out
+    assert out[4] == out[5] and out[8] == out[9] and out[4] != out[8], out
+    # log-mel 后端无区分度 → 全 -1 中性
+    out2 = speaker._student_subclusters(
+        np.stack(X), valid, labels, unsure, 0, segs, 'logmel')
+    assert out2 == [-1] * len(segs), out2
+    print("ok student_subclusters", out)
+
+
+def test_acoustic_windows():
+    from pipeline import acoustic
+    # 0-20s 清晰大声（教师），20-40s 中低能量持续声（讨论嗡嗡），
+    # 40-60s 近静音（自主/测试）
+    rng = np.random.RandomState(1)
+    y = np.concatenate([
+        _tone(200, 20, amp=0.5),
+        (rng.randn(20 * SR) * 0.05).astype(np.float32),
+        (rng.randn(20 * SR) * 0.001).astype(np.float32)])
+    wins = acoustic.window_features(y, 60)
+    assert len(wins) == 12, wins
+    loud, murmur, quiet = wins[2], wins[6], wins[10]
+    assert loud['loud_ratio'] > 0.8, loud
+    assert murmur['murmur_ratio'] > 0.8 and murmur['loud_ratio'] < 0.1, murmur
+    assert quiet['active_ratio'] < 0.1, quiet
+    # 全静音：动态范围不足 → 全零中性特征，不拿噪声当信号
+    wins2 = acoustic.window_features(np.zeros(30 * SR, dtype=np.float32), 30)
+    assert all(w['active_ratio'] == 0 and w['murmur_ratio'] == 0
+               for w in wins2), wins2
+    print("ok acoustic_windows", loud, murmur, quiet)
+
+
 if __name__ == "__main__":
     test_vad_regions()
     test_uncovered_speech()
     test_speaker_teacher_remap()
     test_short_seg_sparse_valid_no_crash()
+    test_student_subclusters()
+    test_acoustic_windows()
     print("ALL PASS")
     test_pick_teacher_cue_tiebreak()
 

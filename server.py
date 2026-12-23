@@ -566,6 +566,23 @@ async def save_report(rid: str, req: Request):
             return JSONResponse({"detail": "报告已被其他人修改，请刷新后重试"},
                                 status_code=409)
         data["online_version"] = current.get("online_version", 0) + 1
+        # 标注闭环：原始预测以库中版本为准留存，客户端提交的
+        # acts_original 一律忽略（防改写标注基准）。旧报告没有
+        # acts_original 且从未修订过（version=0）时，当前 acts
+        # 即原始预测；已修订过的旧报告原始预测已丢失，标 None，
+        # 不拿修订版冒充原始预测污染评估。
+        original = current.get("acts_original")
+        if not original and not current.get("online_version"):
+            original = current.get("acts")
+        data["acts_original"] = original
+        prev_revision = current.get("revision") or {}
+        revision = {"count": int(prev_revision.get("count") or 0) + 1,
+                    "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if original:
+            from pipeline.evaluate import act_diff
+            revision["diff"] = act_diff(original, data.get("acts") or [],
+                                        float(data.get("dur") or 0))
+        data["revision"] = revision
         from build_report import build
         build(data)
         from pipeline.io_utils import atomic_write_json

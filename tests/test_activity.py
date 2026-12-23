@@ -382,6 +382,86 @@ def test_more_instruction_phrasing():
     assert A._parse_duration("给你们一分半", 'zh') == 90
 
 
+def test_acoustic_murmur_discussion():
+    # 无明确指令、ASR 转不出学生的话，但声学上有持续中低能量嗡嗡声
+    # （多人低声交谈）→ 应判小组讨论；无声学证据时同一转写不判讨论。
+    rows = [[0, 20, "我们来看这道题", True, -1, -1],
+            [160, 180, "好我们来看答案", True, -1, -1]]
+    acoustic = []
+    for i in range(36):
+        t = i * 5
+        if 25 <= t < 155:
+            acoustic.append({"t0": float(t), "active_ratio": 0.85,
+                             "murmur_ratio": 0.8, "loud_ratio": 0.05,
+                             "level_rel": 0.2})
+        else:
+            acoustic.append({"t0": float(t), "active_ratio": 0.1,
+                             "murmur_ratio": 0.05, "loud_ratio": 0.0,
+                             "level_rel": 0.02})
+    meta = {"lang": "zh", "dual": {}, "acoustic": acoustic}
+    acts = A.build_acts(rows, windows(180, write_ratio=0.3), 180, meta)
+    check_coverage(acts, 180)
+    assert acts_at(acts, 90) == A.DISCUSS, acts
+    assert meta["activity_windows"][18]["murmur_excess"] > 0.5, meta
+    acts2 = A.build_acts(rows, windows(180, write_ratio=0.3), 180,
+                         {"lang": "zh", "dual": {}})
+    assert acts_at(acts2, 90) != A.DISCUSS, acts2
+    print("ok acoustic_murmur")
+
+
+def test_distinct_student_speakers():
+    # 学生轮替发言：3 名不同学生 → 讨论；同一名学生持续讲 → 上台。
+    rows = [[0, 10, "我们来看这道题", True, -1, -1]]
+    t = 12
+    for i in range(12):
+        rows.append([t, t + 9, "我觉得这道题应该这样解", False, -1, -1])
+        t += 10
+    rows.append([140, 160, "好我们总结一下", True, -1, -1])
+    multi = [-1] + [i % 3 for i in range(12)] + [-1]
+    acts = A.build_acts(rows, windows(160), 160,
+                        {"lang": "zh", "dual": {}, "student_speakers": multi})
+    assert acts_at(acts, 70) == A.DISCUSS, acts
+    single = [-1] + [0] * 12 + [-1]
+    acts = A.build_acts(rows, windows(160), 160,
+                        {"lang": "zh", "dual": {}, "student_speakers": single})
+    assert acts_at(acts, 70) == A.STAGE, acts
+    print("ok distinct_speakers")
+
+
+def test_llm_evidence_and_merge():
+    rows = [[20, 30, "现在小组讨论三分钟，同桌交流一下", True, -1, -1],
+            [200, 210, "我们来看下一题", True, -1, -1]]
+    raw = ('[{"start": 20, "end": 30, "activity": "小组讨论", "kind": "start",'
+           ' "expected_seconds": 180, "confidence": 0.9,'
+           ' "evidence": "现在小组讨论三分钟"},'
+           ' {"start": 100, "end": 110, "activity": "随堂测试", "kind": "start",'
+           ' "confidence": 0.95, "evidence": "现在开始随堂测试不许说话"}]')
+    events = A._parse_llm_events(raw, 300, rows=rows)
+    # 第二条证据在转写里不存在（幻觉指令）→ 丢弃
+    assert len(events) == 1 and events[0]["act"] == A.DISCUSS, events
+    # 合并取并集：规则独有开始指令保留，重复事件互证加成，
+    # LLM 独有事件强度封顶
+    rule = [{"start": 20, "end": 30, "act": A.DISCUSS, "kind": "start",
+             "strength": 1.5, "expected": 180, "text": "小组讨论",
+             "queued_from": None},
+            {"start": 200, "end": 210, "act": A.SELF, "kind": "start",
+             "strength": 1.2, "expected": None, "text": "自己看",
+             "queued_from": None}]
+    llm = [{"start": 24, "end": 32, "act": A.DISCUSS, "kind": "start",
+            "strength": 1.4, "expected": 180, "text": "小组讨论三分钟",
+            "queued_from": None},
+           {"start": 260, "end": 268, "act": A.STAGE, "kind": "start",
+            "strength": 1.6, "expected": None, "text": "上台分享",
+            "queued_from": None}]
+    merged, source = A._merge_events(rule, llm)
+    assert source == "llm+rules" and len(merged) == 3, merged
+    assert merged[0]["strength"] == 1.6, merged          # 互证加成封顶
+    assert any(e["act"] == A.SELF for e in merged), merged  # 规则独有保留
+    stage = [e for e in merged if e["act"] == A.STAGE][0]
+    assert stage["strength"] == 1.25, merged            # LLM 独有封顶
+    print("ok llm_evidence_merge")
+
+
 if __name__ == "__main__":
     test_self_vs_test()
     test_discussion_with_teacher_interjection()
@@ -401,4 +481,7 @@ if __name__ == "__main__":
     test_student_labeled_strong_instruction_rescue()
     test_boundary_snapping()
     test_more_instruction_phrasing()
+    test_acoustic_murmur_discussion()
+    test_distinct_student_speakers()
+    test_llm_evidence_and_merge()
     print("ALL PASS")
