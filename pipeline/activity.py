@@ -576,42 +576,53 @@ def _small_guarded(text, act, lang):
 
 
 def augment_small_model_events(rows, dual, lang, rule_events, meta):
-    """规则 + bge 语义 + Qwen3-0.6B 三路投票补指令事件。
+    """规则 + bge 语义 + 分类器三路投票补指令事件（默认免 Ollama）。
 
-    - 语义与规则同活动命中 → 规则事件强度小幅加成（双来源互证）；
-    - 语义与 0.6B 分类一致且规则未命中 → 新增事件（强度 1.15，
-      低于规则强指令）；英语课以触发词+0.6B 一致为准；
+    - 语义与规则同活动命中 → 规则事件强度小幅加成（双来源互证，
+      每事件最多加成一次）；
+    - 语义与分类器一致且规则未命中 → 新增事件（强度 1.15，
+      低于规则强指令）；英语课以触发词+分类器一致为准；
     - 单路命中只记 meta['small_model_candidates'] 供复核，不进状态机；
-    - Ollama/模型不可用时原样返回规则事件。
+    - 语义模型不可用时原样返回规则事件。
     """
     from pipeline import small_models as SM
-    stats = {'enabled': SM.enabled(), 'semantic': False, 'chat_calls': 0,
+    stats = {'enabled': SM.enabled(), 'backend': SM.backend(),
+             'semantic': False, 'chat_calls': 0,
              'candidates': 0, 'added': 0, 'boosted': 0}
     meta['small_models'] = stats
     meta['small_model_candidates'] = []
     if not stats['enabled']:
         return rule_events
-    utts = [u for u in _teacher_utterances(rows, dual)
-            if u['is_teacher'] and len(u['text'].strip()) >= 4]
+    # 候选单位用原始教师行而非合并句：指令常紧跟授课句被合并，
+    # 整句语义会被授课内容稀释（真实 bge 实测合并后相似度跌破阈值）
+    utts = [{'start': r[0], 'end': r[1], 'text': r[2]}
+            for r in rows if r[3] and len(r[2].strip()) >= 4]
     if not utts:
         return rule_events
     candidates = []  # (utt, act or None, sim or None)
     if lang == 'zh':
         votes = SM.semantic_votes([u['text'] for u in utts])
         if votes is None:
-            print('[activity] 小模型语义投票不可用（Ollama 未装或模型未拉），'
-                  '回退纯规则；安装见 README 小模型一节')
+            print('[activity] 小模型语义投票不可用，回退纯规则')
             return rule_events
         stats['semantic'] = True
         for u, v in zip(utts, votes):
-            if v and v['sim'] >= 0.60 and v['margin'] >= 0.04:
+            # lecture 是负类原型，只挡候选不产生候选；阈值经真实
+            # bge 校准：变体说法 0.60-0.79、授课句可达 0.66，
+            # 故 0.62 圈候选、新增另需分类器一致
+            if v and v['act'] in _SMALL_KEY2ACT \
+                    and v['sim'] >= 0.62 and v['margin'] >= 0.03:
                 candidates.append((u, _SMALL_KEY2ACT[v['act']], v['sim']))
         candidates.sort(key=lambda c: -c[2])
     else:
+        seen = set()
         for u in utts:
-            if _EN_CANDIDATE.search(u['text']):
+            if _EN_CANDIDATE.search(u['text']) \
+                    and u['text'] not in seen:
+                seen.add(u['text'])
                 candidates.append((u, None, None))
     events = [dict(e) for e in rule_events]
+    boosted_ids = set()
     for u, act, sim in candidates:
         if act is not None and _small_guarded(u['text'], act, lang):
             continue
@@ -624,10 +635,17 @@ def augment_small_model_events(rows, dual, lang, rule_events, meta):
                     dup = e
                     break
         if dup is not None:
-            dup['strength'] = min(1.6, dup['strength'] + 0.1)
-            stats['boosted'] += 1
+            if id(dup) not in boosted_ids:
+                boosted_ids.add(id(dup))
+                dup['strength'] = min(1.6, dup['strength'] + 0.1)
+                stats['boosted'] += 1
             continue
-        if stats['chat_calls'] >= 30:
+        # 英语课规则已命中附近活动时不浪费分类调用
+        if act is None and any(
+                e['kind'] == 'start' and abs(e['start'] - u['start']) < 45
+                for e in events):
+            continue
+        if stats['chat_calls'] >= 20:
             break
         stats['candidates'] += 1
         stats['chat_calls'] += 1

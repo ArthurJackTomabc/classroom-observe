@@ -22,7 +22,7 @@ python server.py
 - **英文主转写/回退**：faster-whisper。自动挑选本地模型，优先 `models/faster-whisper-turbo-int8/`（large-v3-turbo 的 int8 CTranslate2 量化，约 820MB，≤1GB，中文数学术语识别显著优于 small），其次 `models/faster-whisper-small/`；都没有时按 `CLASSROOM_WHISPER_MODEL`（默认 medium）联网下载。也可设置 `CLASSROOM_WHISPER_MODEL` 为本地完整 CTranslate2 模型目录或 faster-whisper 支持的模型名。离线部署请提前准备完整模型文件，而非仅 model.bin。
 - **中文辅助转写**：下载并解压 [sherpa-onnx Paraformer-zh small](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2) 到 `models/sherpa-onnx-paraformer-zh-small-2024-03-09/`，包含 `model.int8.onnx` 和 `tokens.txt`。英文课不使用这个中文引擎。
 - **姿态**：默认 YOLO11s-pose（约 20MB，检出与关键点精度优于 n 档）。首次分析时若 `models/weights/yolo11s-pose.onnx` 缺失，会尝试从 Ultralytics 官方发布下载 pt 并导出（导出需 `pip install ultralytics`）；仍不可用且已有 `yolo11n-pose.onnx` 时自动回退 n 档，报告 meta 如实记录实际模型。也可手动导出：`yolo export model=models/weights/yolo11s-pose.pt format=onnx imgsz=960`。权重和导出尺寸应与配置一致；纯 CPU 机器觉得慢可设 `CLASSROOM_YOLO_MODEL=yolo11n-pose`。
-- **小模型组合（1G 内，可选但推荐）**：本地装 [Ollama](https://ollama.com) 后拉两个模型——`ollama pull qwen3:0.6b`（约 523MB）与 `ollama pull znbang/bge:small-zh-v1.5-q8_0`（约 26MB），加上姿态 s 模型总新增约 570MB。文本不出本机；Ollama 未装或模型未拉时自动回退纯规则，不影响分析。见下方“小模型三路投票”。
+- **小模型组合（1G 内，默认开，免 Ollama）**：bge-small-zh 量化 ONNX（约 24MB）首次分析时自动下载到 `models/bge-small-zh-v1.5/`，经已有依赖 onnxruntime 直跑；第三票是字符分类器（无模型文件）。加上姿态 s 模型总新增约 44MB。下载失败自动回退纯规则，不影响分析；离线部署请预置模型文件并设 `CLASSROOM_SMALL_DOWNLOAD=0`。已装 Ollama 的机器可设 `CLASSROOM_SMALL_BACKEND=ollama` 改走 Ollama 的 bge+Qwen3-0.6B。见下方“小模型三路投票”。
 - **声纹**：下载 [CAM++ 声纹模型](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx)（约 28MB）到 `models/3dspeaker_speech_campplus_sv_zh_en_16k_common.onnx`，或经 `CLASSROOM_CAMPP_MODEL` 指定路径。优先走 sherpa-onnx 官方 `SpeakerEmbeddingExtractor`（内置匹配的 fbank+CMN 预处理）；缺失/失败回退裸 ONNX，再回退 log-mel（效果有限）。
 
 ## 参数
@@ -33,8 +33,9 @@ python server.py
 | `CLASSROOM_WHISPER_DEVICE` / `CLASSROOM_WHISPER_COMPUTE` | cuda / int8_float16 | 推理设备与精度；加载失败可回退 CPU int8 |
 | `CLASSROOM_WHISPER_BEAM` | 5 | 解码 beam size |
 | `CLASSROOM_YOLO_MODEL` / `CLASSROOM_YOLO_IMGSZ` / `CLASSROOM_YOLO_CONF` | yolo11s-pose / 960 / 0.25 | 姿态模型、输入尺寸与阈值；s 文件缺失且有 n 时回退 n |
-| `CLASSROOM_SMALL_MODELS` | 1 | 1G 内小模型组合（本地 Ollama 三路投票）；0 关闭 |
-| `CLASSROOM_OLLAMA_URL` / `CLASSROOM_SMALL_EMBED_MODEL` / `CLASSROOM_SMALL_CHAT_MODEL` | `http://127.0.0.1:11434` / `znbang/bge:small-zh-v1.5-q8_0` / `qwen3:0.6b` | 小模型服务与模型名 |
+| `CLASSROOM_SMALL_MODELS` | 1 | 1G 内小模型组合三路投票；0 关闭 |
+| `CLASSROOM_SMALL_BACKEND` | local | local=免 Ollama（bge ONNX+字符分类器）；ollama=走本地 Ollama |
+| `CLASSROOM_OLLAMA_URL` / `CLASSROOM_SMALL_EMBED_MODEL` / `CLASSROOM_SMALL_CHAT_MODEL` | `http://127.0.0.1:11434` / `znbang/bge:small-zh-v1.5-q8_0` / `qwen3:0.6b` | 仅 ollama 后端 |
 | `CLASSROOM_FRAME_FPS` | 1 | 抽帧率（正整数） |
 | `CLASSROOM_TEACHER_ZONE` | -1（自动） | 讲台区 y 边界（画面高度比例）；行为计数只统计该线以下的学生区 |
 | `CLASSROOM_ENHANCE` | 0 | 设为 1 开启音频高通与降噪，可能损伤人声，需对比验证 |
@@ -73,7 +74,7 @@ python server.py
 
 ## 小模型三路投票（1G 内）
 
-在 1G 模型预算内不用通用大模型，改用小模型组合补规则短板（`pipeline/small_models.py`，经本地 Ollama 调用）：bge-small-zh 语义向量把每句教师话与各活动原型说法做相似度匹配，补规则词表漏掉的变体说法；Qwen3-0.6B 只对单句候选做六选一分类（输出格式锁死），不通读转写自由抽取。判定三路投票：语义与规则同活动命中则规则事件互证加成；语义与 0.6B 一致且规则未命中才新增指令事件（强度低于规则强指令）；单路命中只记入 `meta.small_model_candidates` 供复核，不进状态机。将来时/讲规则/否定/回顾语境与规则同口径防护。英语课无中文语义模型，改以宽松触发词圈候选、0.6B 分类确认。Ollama 未装、模型未拉或超时自动回退纯规则；`meta.small_models` 记录每节课的投票统计。视觉大模型裁决低置信段不在 1G 预算内做（该档位视觉模型中文与远景细节不足），画面侧预算花在姿态模型升 s 档。
+在 1G 模型预算内不用通用大模型，改用小模型组合补规则短板（`pipeline/small_models.py`，默认免 Ollama）：bge-small-zh 量化 ONNX 语义向量把每句教师话与各活动原型说法做相似度匹配（原型含授课负类，挡“请看黑板”这类易混句），补规则词表漏掉的变体说法；第三票是字符 n-gram 逻辑回归分类器（内置课堂指令说法训练，无模型文件），对单句做六选一分类。判定三路投票：语义与规则同活动命中则规则事件互证加成；语义与分类器一致且规则未命中才新增指令事件（强度低于规则强指令）；单路命中只记入 `meta.small_model_candidates` 供复核，不进状态机。将来时/讲规则/否定/回顾语境与规则同口径防护。英语课无中文语义模型，改以宽松触发词圈候选、分类器确认。模型下载/推理失败自动回退纯规则；`meta.small_models` 记录每节课的投票统计。已装 Ollama 时可设 `CLASSROOM_SMALL_BACKEND=ollama`，语义与第三票改走 Ollama 的 bge+Qwen3-0.6B。视觉大模型裁决低置信段不在 1G 预算内做（该档位视觉模型中文与远景细节不足），画面侧预算花在姿态模型升 s 档。
 
 ## 标注闭环与评估
 

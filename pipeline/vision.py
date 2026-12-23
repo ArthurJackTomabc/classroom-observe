@@ -62,7 +62,19 @@ def _download_pt(pt):
         os.makedirs(os.path.dirname(pt), exist_ok=True)
         print(f"[vision] 下载 {C.YOLO_MODEL}.pt …")
         tmp = pt + ".part"
-        urllib.request.urlretrieve(url, tmp)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "classroom-observe"})
+        with urllib.request.urlopen(req, timeout=180) as resp, \
+                open(tmp, "wb") as f:
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+        if os.path.getsize(tmp) < 1024 * 1024:
+            os.remove(tmp)
+            print(f"[vision] {C.YOLO_MODEL}.pt 下载不完整，已丢弃")
+            return False
         os.replace(tmp, pt)
         return True
     except Exception as e:
@@ -97,8 +109,14 @@ def ensure_onnx():
     if os.path.exists(pt):
         try:
             from ultralytics import YOLO
-            YOLO(pt).export(format="onnx", imgsz=C.YOLO_IMGSZ, opset=13,
-                            simplify=True)
+            exported = YOLO(pt).export(format="onnx", imgsz=C.YOLO_IMGSZ,
+                                       opset=13, simplify=True)
+            # 导出文件位置随 ultralytics 版本而异，以返回值准并归位
+            if exported and os.path.isfile(str(exported)) \
+                    and os.path.abspath(str(exported)) != os.path.abspath(onnx):
+                os.replace(str(exported), onnx)
+            if not os.path.isfile(onnx):
+                raise FileNotFoundError(f"导出未生成 {onnx}")
             _EFFECTIVE_MODEL = C.YOLO_MODEL
             return onnx
         except Exception as e:

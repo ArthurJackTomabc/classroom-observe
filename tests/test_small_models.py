@@ -10,15 +10,16 @@ from pipeline import small_models as SM
 
 def test_semantic_votes_cosine():
     # 假向量：原型按活动给正交基，候选文本给 discuss 方向
-    basis = {'stage': [1, 0, 0, 0], 'self': [0, 1, 0, 0],
-             'discuss': [0, 0, 1, 0], 'test': [0, 0, 0, 1]}
+    basis = {'stage': [1, 0, 0, 0, 0], 'self': [0, 1, 0, 0, 0],
+             'discuss': [0, 0, 1, 0, 0], 'test': [0, 0, 0, 1, 0],
+             'lecture': [0, 0, 0, 0, 1]}
     proto_act = {}
     for act, phrases in SM.PROTOTYPES.items():
         for p in phrases:
             proto_act[p] = act
 
     def fake_embed(texts):
-        return [basis[proto_act[t]] if t in proto_act else [0, 0, 0.9, 0.1]
+        return [basis[proto_act[t]] if t in proto_act else [0, 0, 0.9, 0.1, 0]
                 for t in texts]
 
     votes = SM.semantic_votes(['凑一起碰碰想法'], embed_fn=fake_embed)
@@ -34,6 +35,20 @@ def test_classify_parse():
     assert SM.classify_candidate(
         'x', chat_fn=lambda p: '{"activity": "自由活动"}') is None
     print('ok classify_parse')
+
+
+def test_local_char_classifier_and_tokenizer():
+    # 默认后端免 Ollama：字符分类器直接分类
+    assert SM.backend() == 'local'
+    assert SM.classify_candidate('前后左右凑一凑碰碰想法') == '小组讨论'
+    assert SM.classify_candidate('请大家看黑板听我讲') == '教师授课'
+    assert SM.classify_candidate('把试卷发下去闭卷完成') == '随堂测试'
+    # WordPiece 分词：中文逐字、英文子词、未知回退
+    vocab = {'[CLS]': 0, '[SEP]': 1, '[UNK]': 2, '讨': 3, '论': 4,
+             'dis': 5, '##cuss': 6}
+    assert SM._encode('讨论', vocab) == [0, 3, 4, 1]
+    assert SM._encode('discuss', vocab) == [0, 5, 6, 1]
+    print('ok local_classifier_tokenizer')
 
 
 def _augment(rows, votes, label):
@@ -123,6 +138,7 @@ def test_yolo_fallback_to_n():
 if __name__ == '__main__':
     test_semantic_votes_cosine()
     test_classify_parse()
+    test_local_char_classifier_and_tokenizer()
     test_two_votes_add_event()
     test_single_vote_no_event_and_guard()
     test_rule_boost_and_degrade()

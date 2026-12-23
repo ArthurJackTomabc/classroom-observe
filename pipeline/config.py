@@ -16,9 +16,11 @@
   CLASSROOM_CACHE_VERSION   缓存版本号，改模型/参数后自动失效（默认 4）
   CLASSROOM_TEACHER_ZONE    讲台/教师区 y 边界（画面高度比例，默认自动估计）
   CLASSROOM_LLM_BASE_URL/MODEL/API_KEY  可选语义模型（OpenAI 兼容）抽取活动指令，默认关闭
-  CLASSROOM_SMALL_MODELS    1G 内小模型组合（本地 Ollama：bge 语义匹配+Qwen3-0.6B 候选验证）默认 1，Ollama 不可用自动回退纯规则
-  CLASSROOM_OLLAMA_URL      Ollama 地址（默认 http://127.0.0.1:11434）
-  CLASSROOM_SMALL_EMBED_MODEL / CLASSROOM_SMALL_CHAT_MODEL  小模型名覆盖
+  CLASSROOM_SMALL_MODELS    1G 内小模型组合默认 1（免 Ollama：bge ONNX 语义匹配+字符分类器三路投票），模型不可用自动回退纯规则
+  CLASSROOM_SMALL_BACKEND   local（默认）/ ollama（语义与分类走本地 Ollama bge+Qwen3-0.6B）
+  CLASSROOM_SMALL_DOWNLOAD  1=bge 模型缺失时自动下载约24MB（默认 1）
+  CLASSROOM_OLLAMA_URL      Ollama 地址（默认 http://127.0.0.1:11434，仅 ollama 后端）
+  CLASSROOM_SMALL_EMBED_MODEL / CLASSROOM_SMALL_CHAT_MODEL  Ollama 后端模型名覆盖
 """
 import os
 
