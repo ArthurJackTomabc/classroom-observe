@@ -261,8 +261,17 @@ def run(video_path, attach_media=True, progress=None):
             shutil.rmtree(frames_dir, ignore_errors=True)
             extract.extract_frames(video_path, frames_dir, fps=C.FRAME_FPS)
             _cache_mark(frames_dir, vis_key)
-        vis = vision.analyze(frames_dir, dur, vis_json, progress=stage('画面识别', 68, 27))
-        _cache_mark(vis_json, vis_key)
+        try:
+            vis = vision.analyze(frames_dir, dur, vis_json,
+                                 progress=stage('画面识别', 68, 27))
+            _cache_mark(vis_json, vis_key)
+        except Exception as e:
+            # onnxruntime 环境损坏等画面侧故障不整节报错：活动识别
+            # 以转写为主，画面信号缺失只是少一路证据。不写缓存标记，
+            # 环境修好后重新分析会自动重算画面。
+            print(f'[vision] 画面识别不可用（{e}），跳过画面信号继续分析')
+            vis = {'windows': [], 'behavior_events': [],
+                   'podium_events': [], 'model': None, 'ep': None}
     windows = vis["windows"]
     meta['vision'] = {"model": vis.get("model"), "imgsz": vis.get("imgsz"),
                       "ep": vis.get("ep"), "windows": len(windows),
