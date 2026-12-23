@@ -30,10 +30,22 @@ _ZONE_FALLBACK = 0.32
 
 
 def ensure_onnx():
-    """pt → onnx 一次性导出（torch 仅在此使用）。"""
+    """pt → onnx 导出（torch 仅在此使用）。onnx 输入尺寸与配置不一致时
+    自动重导出，不让改 CLASSROOM_YOLO_IMGSZ 的用户陷入手动删文件死胡同。"""
     onnx = C.yolo_onnx_path()
     if os.path.exists(onnx):
-        return onnx
+        try:
+            import onnxruntime as ort
+            shape = ort.InferenceSession(
+                onnx, providers=["CPUExecutionProvider"]).get_inputs()[0].shape
+            if len(shape) == 4 and isinstance(shape[2], int) and shape[2] != C.YOLO_IMGSZ:
+                print(f"[vision] onnx 输入 {shape[2]} 与配置 imgsz={C.YOLO_IMGSZ} "
+                      "不一致，重新导出")
+                os.remove(onnx)
+            else:
+                return onnx
+        except Exception:
+            return onnx
     pt = C.yolo_pt_path()
     if not os.path.exists(pt):
         raise FileNotFoundError(
@@ -44,17 +56,34 @@ def ensure_onnx():
     return onnx
 
 
+_SESSION_CACHE = {}
+
+
 def _session():
+    """模块级缓存 session（连续分析多节不重载模型）；GPU provider
+    创建失败逐级降级 CPU，不整节报错。"""
+    key = (ensure_onnx(), C.YOLO_IMGSZ)
+    if key in _SESSION_CACHE:
+        return _SESSION_CACHE[key]
     from pipeline.cuda_setup import setup as _cuda_setup
     _cuda_setup()
     import onnxruntime as ort
     avail = ort.get_available_providers()
     prefer = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if p in avail]
-    providers = (prefer + ["CPUExecutionProvider"])[:2] if prefer else ["CPUExecutionProvider"]
     so = ort.SessionOptions()
     so.log_severity_level = 3
-    sess = ort.InferenceSession(ensure_onnx(), sess_options=so, providers=providers)
-    return sess, sess.get_providers()[0]
+    last_err = None
+    for providers in ([[p, "CPUExecutionProvider"] for p in prefer]
+                      + [["CPUExecutionProvider"]]):
+        try:
+            sess = ort.InferenceSession(key[0], sess_options=so, providers=providers)
+            result = (sess, sess.get_providers()[0])
+            _SESSION_CACHE[key] = result
+            return result
+        except Exception as e:
+            last_err = e
+            print(f"[vision] provider {providers} 初始化失败（{e}），降级")
+    raise RuntimeError(f"YOLO 推理后端初始化失败: {last_err}")
 
 
 def _letterbox(im, size):
@@ -186,7 +215,9 @@ def _person_flags(k):
     head_y = float(nose[1]) if nose[2] > .3 else (float(min(l_sh[1], r_sh[1]))
                                                 if min(l_sh[2], r_sh[2]) > .3 else None)
     torso = float(scale)
-    vis_y = [float(k[i][1]) for i in (0, 5, 6, 9, 10, 11, 12) if k[i][2] > .3]
+    # top_y 不含腕：举手学生腕部远高于头部，含腕会把举手学生划进讲台区、
+    # 举手计数被自己吃掉
+    vis_y = [float(k[i][1]) for i in (0, 5, 6, 11, 12) if k[i][2] > .3]
     top_y = min(vis_y) if vis_y else None
     return int(raised), int(write_pose), int(stand), int(visible), hip_y, head_y, torso, top_y
 
@@ -225,8 +256,10 @@ def _frame_stats(kpts, zone_y=None, box_h=None, img_h=None):
         if hip_y is not None:
             out["hips"].append(hip_y)
         if head_y is not None:
+            # heads/torsos 成对 append：_estimate_zone 用同一人的头+躯干，
+            # 错位会把 zone 估偏
             out["heads"].append(head_y)
-        out["torsos"].append(torso)
+            out["torsos"].append(torso)
     out["hip_med"] = float(np.median(out["hips"])) if out["hips"] else None
     return out
 
@@ -390,7 +423,8 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
         pos = [v for v in vals if v > 0]
         if len(pos) < max(1, int(np.ceil(frac * len(vals)))):
             return 0
-        return int(np.median(pos))
+        # 对全部帧取中位数：[0,5] 不应报 5 人
+        return int(np.median(vals))
 
     raw_n = [int(np.median(a["n"])) if a["n"] else 0 for a in agg]
     raw_ns = [int(np.median(a["n_student"])) if a["n_student"] else 0 for a in agg]
@@ -435,8 +469,8 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
             "teacher_zone_y": round(zone_y / img_h, 3), "zone_auto": zone_auto,
             "behavior_events": behavior_events(windows, dur,
                                                min_windows=min(3, max(1, n_win)))}
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    from pipeline.io_utils import atomic_write_json
+    atomic_write_json(out_json, data)
     print(f"[vision] {len(frames)} 帧 → {n_win} 窗口, 后端 {ep}, "
           f"候选事件 {len(data['behavior_events'])}, 耗时 {time.time() - t0:.1f}s")
     return data

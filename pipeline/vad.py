@@ -16,10 +16,19 @@ def read_wav(path):
         if w.getframerate() != SR:
             raise ValueError(f"需要 16kHz, 实际 {w.getframerate()}")
         n_ch = w.getnchannels()
-        y = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+        width = w.getsampwidth()
+        raw = w.readframes(w.getnframes())
+    if width == 2:
+        y = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    elif width == 1:
+        y = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128) / 128.0
+    elif width == 4:
+        y = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    else:
+        raise ValueError(f"不支持的 wav 采样位宽: {width * 8}bit")
     if n_ch > 1:
-        y = y.reshape(-1, n_ch).mean(axis=1)
-    return y.astype(np.float32) / 32768.0
+        y = y[:len(y) // n_ch * n_ch].reshape(-1, n_ch).mean(axis=1)
+    return y.astype(np.float32)
 
 
 def vad_regions(y, win_ms=20, hop_ms=10, thresh_ratio=0.25,

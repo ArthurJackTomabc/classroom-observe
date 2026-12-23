@@ -9,7 +9,7 @@ FF = imageio_ffmpeg.get_ffmpeg_exe()
 
 def _run(args):
     r = subprocess.run(args, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.PIPE, text=True)
+                       stderr=subprocess.PIPE, text=True, errors='replace')
     if r.returncode != 0:
         tail = (r.stderr or '').strip().splitlines()[-3:]
         raise RuntimeError('ffmpeg 失败: ' + ' | '.join(tail))
@@ -21,7 +21,9 @@ def extract_audio(video_path, wav_path, sr=16000, enhance=False):
     enhance=True 时加轻量降噪+高通（CLASSROOM_ENHANCE=1），适合教室混响大场景；
     默认关闭（避免过度处理损伤人声）。
     """
-    os.makedirs(os.path.dirname(wav_path), exist_ok=True)
+    _d = os.path.dirname(wav_path)
+    if _d:
+        os.makedirs(_d, exist_ok=True)
     args = [FF, "-hide_banner", "-y", "-i", video_path,
             "-vn", "-ac", "1", "-ar", str(sr)]
     if enhance:

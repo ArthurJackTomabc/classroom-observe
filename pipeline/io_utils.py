@@ -26,4 +26,4 @@ def atomic_write_text(path, text):
 
 
 def atomic_write_json(path, obj):
-    atomic_write_text(path, json.dumps(obj, ensure_ascii=False))
+    atomic_write_text(path, json.dumps(obj, ensure_ascii=False, allow_nan=False))

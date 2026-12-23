@@ -31,7 +31,7 @@ python server.py
 | `CLASSROOM_WHISPER_MODEL` | 自动挑本地 turbo-int8 / small，否则 medium | 转写模型 |
 | `CLASSROOM_WHISPER_DEVICE` / `CLASSROOM_WHISPER_COMPUTE` | cuda / int8_float16 | 推理设备与精度；加载失败可回退 CPU int8 |
 | `CLASSROOM_WHISPER_BEAM` | 5 | 解码 beam size |
-| `CLASSROOM_YOLO_MODEL` / `CLASSROOM_YOLO_IMGSZ` / `CLASSROOM_YOLO_CONF` | yolo11n-pose / 960 / 0.3 | 姿态模型、输入尺寸与阈值 |
+| `CLASSROOM_YOLO_MODEL` / `CLASSROOM_YOLO_IMGSZ` / `CLASSROOM_YOLO_CONF` | yolo11n-pose / 960 / 0.25 | 姿态模型、输入尺寸与阈值 |
 | `CLASSROOM_FRAME_FPS` | 1 | 抽帧率（正整数） |
 | `CLASSROOM_TEACHER_ZONE` | -1（自动） | 讲台区 y 边界（画面高度比例）；行为计数只统计该线以下的学生区 |
 | `CLASSROOM_ENHANCE` | 0 | 设为 1 开启音频高通与降噪，可能损伤人声，需对比验证 |
@@ -53,7 +53,7 @@ python server.py
 
 - **语言自动检测**：转写前对全片音频预检语言（不再只看前 30s），检出英语后自动注入英文课堂热词（quadratic function、parabola、vertex 等）并锁定英语解码；也可在代码调用 `asr.transcribe(..., language='en')` 强制。
 - **分段方式**：按 VAD 语音区间逐段转写（一段=一次连续发声），师生切换处自然切开，时间戳不重叠、不丢字；该逻辑中英文通用，避免 whisper 把多人发言并成跨说话人大段导致声纹误归。
-- **漏段补回**：中文课用 Paraformer 第二引擎补段并做交叉验证；英语课改由 whisper 主引擎对 VAD 缺口逐段补转写（`asr.recover_gaps_whisper`），不再直接跳过。
+- **漏段补回**：中文课 SenseVoice 主引擎时用 SenseVoice 补段（失败回退 Paraformer），Paraformer 做逐段交叉验证；英语课改由 whisper 主引擎对 VAD 缺口逐段补转写（`asr.recover_gaps_whisper`），不再直接跳过。
 - **师生判定**：CAM++ 声纹为中英双语模型（zh_en），英语课同样适用；二分类与时间平滑逻辑语言无关。
 - **提问与用语**：英文词表按词边界匹配，疑问词覆盖 what/why/how/can you/do you 等（丢问号也能判提问），探究式含 explain/compare/justify/what if 等；活动判定（小组讨论/上台分享/随堂测试）使用英文指令词表。
 - **报告**：页面元信息自动显示"英语课"；英语课无双引擎一致率（无第二引擎），显示为空属正常。
@@ -68,7 +68,7 @@ python server.py
 
 ## 局限与改进建议
 
-- 师生判定以 CAM++ 声纹聚类为主（发言最长簇=教师），辅以时间平滑与文本兜底；声纹可信时关闭激进的文本回捞，避免把学生齐读误标教师。低置信段标“待核”，不计入师生统计，须人工复核。
+- 师生判定以 CAM++ 声纹聚类为主（教师簇由发言时长+教师口吻线索密度共同判定，时长接近时不只看最长簇），辅以时间平滑与文本兜底；声纹可信时关闭激进的文本回捞，避免把学生齐读误标教师。低置信段标“待核”，不计入师生统计，须人工复核。
 - 画面行为（举手/站立/伏案）只统计学生区：自动估计讲台区排除教师手势；近景大目标（上台呈现者）不计举手；站立需 ≥2 人同时、举手/站立需连续多窗口才成候选，大幅抑制教师手势与单帧毛刺误报。多机位切换、远景遮挡仍可能漏检/误检，候选须回放确认。
 - 能量 VAD 会将背景噪声当语音，中文补段可能产生幻觉或重复。课堂视频中英混讲、多人同时说话及术语会影响识别；英文不使用中文第二引擎。双引擎文本一致率不是准确率。
 - 姿态只基于稀疏画面，不能据此判断学生注意力或真实学习成效。活动类型由规则推测，须复核。
@@ -85,6 +85,8 @@ python tests/test_pipeline.py
 python tests/test_vision.py
 # API 测试还需 pip install httpx
 python tests/test_server.py
+python tests/test_sense_asr.py
+python tests/test_io_utils.py
 ```
 
 这些仅是合成音频、模拟模型和规则测试，不能代替真实课堂、模型加载、浏览器及端到端验证。

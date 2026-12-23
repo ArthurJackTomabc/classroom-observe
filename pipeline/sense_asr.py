@@ -128,7 +128,8 @@ def _speech_regions(y):
                           max_speech_duration_s=15))
         return [(t["start"] / 16000.0, t["end"] / 16000.0) for t in ts
                 if t["end"] - t["start"] >= 4800]
-    except Exception:
+    except Exception as e:
+        print(f"[sense-asr] Silero VAD 不可用（{e}），回退能量 VAD，切段质量下降")
         from pipeline.vad import vad_regions
         out = []
         for a, b in vad_regions(y, min_speech=0.3):
@@ -195,8 +196,14 @@ def _decode(rec, y, regions):
         s.accept_waveform(16000, y[i0:i1])
         streams.append((a, b, i0 / 16000.0, s))
     out = []
+    _decode.failed = 0
     for a, b, offset, s in streams:
-        rec.decode_streams([s])
+        try:
+            rec.decode_streams([s])
+        except Exception as e:
+            _decode.failed += 1
+            print(f"[sense-asr] 区间 {a:.1f}-{b:.1f}s 解码失败跳过: {e}")
+            continue
         lang = _norm_lang(getattr(s.result, "lang", ""))
         sub = _split_tokens(getattr(s.result, "tokens", None),
                             getattr(s.result, "timestamps", None),
@@ -242,18 +249,20 @@ def transcribe(wav_path, progress=None):
         rows = Transcript()
         rows.lang = "zh"
         rows.engine = "sensevoice"
+        rows.failed = 0
         return rows
-    # 探针：累计约 60 秒语音或 30 段，判定语种
-    probe, acc = [], 0.0
-    for r in regions:
-        probe.append(r)
-        acc += r[1] - r[0]
-        if acc >= 60 or len(probe) >= 30:
-            break
+    # 探针：全片均匀抽约 30 段判定语种（只看开头会被片头英文歌/
+    # 中文交代事项误导整节课的引擎选择）
+    if len(regions) <= 30:
+        probe = list(regions)
+    else:
+        step = len(regions) / 30
+        probe = [regions[int(i * step)] for i in range(30)]
     lang = _vote_lang(_decode(_recognizer("auto"), y, probe))
     rows = Transcript()
     rows.lang = lang
     rows.engine = "sensevoice"
+    rows.failed = 0
     if lang == "en":
         print("[sense-asr] 探针判定为英文课，交回 Whisper 主转写")
         return rows
@@ -262,6 +271,7 @@ def transcribe(wav_path, progress=None):
     for i in range(0, len(regions), 32):
         for a, b, text, _l in _decode(rec, y, regions[i:i + 32]):
             rows.append([a, b, text])
+        rows.failed += getattr(_decode, 'failed', 0)
         done += len(regions[i:i + 32])
         if progress:
             progress(done / len(regions))

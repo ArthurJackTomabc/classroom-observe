@@ -108,3 +108,24 @@ def yolo_onnx_path():
 
 def yolo_pt_path():
     return os.path.join(MODELS, "weights", f"{YOLO_MODEL}.pt")
+
+# ---- 配置校验：非法值在此 clamp 并警告，不在深处以难懂方式爆炸 ----
+def _clamp(name, value, lo, hi):
+    clamped = max(lo, min(hi, value))
+    if clamped != value:
+        print(f"[config] {name}={value} 超出 [{lo},{hi}]，已调整为 {clamped}")
+    return clamped
+
+
+FRAME_FPS = _clamp("CLASSROOM_FRAME_FPS", FRAME_FPS, 1, 10)
+YOLO_IMGSZ = _clamp("CLASSROOM_YOLO_IMGSZ", YOLO_IMGSZ, 320, 1920)
+YOLO_CONF = _clamp("CLASSROOM_YOLO_CONF", YOLO_CONF, 0.05, 0.95)
+WHISPER_BEAM = _clamp("CLASSROOM_WHISPER_BEAM", WHISPER_BEAM, 1, 10)
+SENSEVOICE_THREADS = _clamp("CLASSROOM_SENSEVOICE_THREADS", SENSEVOICE_THREADS, 1, 16)
+if TEACHER_ZONE_Y > 1:
+    print(f"[config] CLASSROOM_TEACHER_ZONE={TEACHER_ZONE_Y} >1，已调整为 1")
+    TEACHER_ZONE_Y = 1.0
+if ZH_ASR not in ("sensevoice", "whisper"):
+    print(f"[config] CLASSROOM_ZH_ASR={ZH_ASR!r} 不认识（应为 sensevoice/whisper），"
+          "按 sensevoice 处理")
+    ZH_ASR = "sensevoice"

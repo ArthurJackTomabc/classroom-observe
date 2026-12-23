@@ -143,7 +143,13 @@ _CN_NUM = {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5,
 
 
 def _parse_duration(text, lang):
-    """从指令文本解析预计时长（秒），无则 None。"""
+    """从指令文本解析预计时长（秒），无则 None。clamp 到 [10,1800]：
+    “一百分钟后”这类无关数字不得把先验覆盖整节课。"""
+    v = _parse_duration_raw(text, lang)
+    return max(10.0, min(1800.0, v)) if v else None
+
+
+def _parse_duration_raw(text, lang):
     if lang == 'en':
         m = re.search(r'(\d+(?:\.\d+)?)\s*(minutes?|mins?|seconds?|secs?)\b', text.lower())
         if m:
@@ -235,7 +241,7 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
     events = []
     for u in _teacher_utterances(rows, dual):
         text = u['text']
-        probe = (text + ' ' + u['dual']).lower() if lang == 'en' else text + u['dual']
+        probe = (text + ' ' + u['dual']).lower() if lang == 'en' else text + ' ' + u['dual']
 
         def evidence(pos):
             return _clause(text, pos) if pos < len(text) else _clause(u['dual'], pos - len(text))
@@ -310,7 +316,7 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
 
         # 结束事件：通用结束清全部先验，特定结束只清对应活动；
         # 同句后面紧跟新活动指令时不单独记结束（新指令会覆盖旧状态）
-        end_specs = [(None, _END_PAT[lang])]
+        end_specs = [(None, _END_PAT.get(lang, _END_PAT['zh']))]
         end_specs += [(act, pat) for act, pat in
                       (_ZH_END_ACT if lang == 'zh' else _EN_END_ACT).items()]
         for end_act, end_pat in (end_specs if u['is_teacher'] else []):
@@ -319,6 +325,10 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
                 continue
             if any(pos > end_m.start() for _, _, pos in hits):
                 continue
+            # 同句“布置完马上收回”（小组讨论三分钟，时间到）：结束短语在
+            # 指令之后，指令视为取消，不生成开始事件
+            if hits and end_act is None:
+                hits = [(a, st, pos) for a, st, pos in hits if pos > end_m.start()]
             events.append({'start': u['start'], 'end': u['end'], 'act': end_act,
                            'kind': 'end', 'strength': 1.0, 'expected': None,
                            'text': evidence(end_m.start()),
@@ -343,12 +353,14 @@ def extract_instruction_events(rows, dual=None, lang='zh'):
                            'kind': 'start', 'strength': first[1],
                            'expected': first_expected,
                            'text': evidence(first[2]), 'queued_from': None})
+            _acc = first_expected or 60
             for i, (act, strength, pos) in enumerate(hits[1:], 1):
                 events.append({'start': u['start'], 'end': u['end'], 'act': act,
                                'kind': 'start', 'strength': strength * 0.9,
                                'expected': _seg_duration(i),
                                'text': evidence(pos),
-                               'queued_from': u['end'] + (first_expected or 60)})
+                               'queued_from': u['end'] + _acc})
+                _acc += _seg_duration(i) or 60
         else:
             act, strength, pos = max(hits, key=lambda h: h[1])
             events.append({'start': u['start'], 'end': u['end'], 'act': act,
@@ -387,11 +399,18 @@ def _parse_llm_events(raw, dur):
             continue
         if not (0 <= start <= dur) or end < start:
             continue
-        exp = it.get('expected_seconds')
+        def _num(v, default=None):
+            try:
+                x = float(v)
+            except (TypeError, ValueError):
+                return default
+            return x if x == x and abs(x) != float('inf') else default
+        exp = _num(it.get('expected_seconds'))
+        conf = _num(it.get('confidence', 1.0), 1.0)
         out.append({'start': start, 'end': min(end, dur),
                     'act': act if kind == 'start' else None, 'kind': kind,
-                    'strength': max(0.3, min(1.6, float(it.get('confidence', 1.0)) * 1.4)),
-                    'expected': float(exp) if exp else None,
+                    'strength': max(0.3, min(1.6, conf * 1.4)),
+                    'expected': max(10.0, min(1800.0, exp)) if exp else None,
                     'text': str(it.get('evidence', ''))[:120],
                     'queued_from': None})
     return out
@@ -452,13 +471,14 @@ def _merge_events(rule_events, llm_events):
 
 # ---------------- 窗口证据与状态机解码 ----------------
 
-def _window_features(rows, windows, a, b):
+def _window_features(rows, windows, a, b, unknown=frozenset()):
     span = max(b - a, 1e-6)
     t_speech = s_speech = 0.0
     stu_segs, stu_short, t_segs = 0, 0, 0
-    for r in rows:
+    for i, r in enumerate(rows):
         ov = min(r[1], b) - max(r[0], a)
-        if ov <= 0:
+        if ov <= 0 or i in unknown:
+            # 声纹待核段不计入师生证据（此前全被当学生，讨论/上台易误判）
             continue
         if r[3]:
             t_speech += ov
@@ -638,11 +658,12 @@ def build_acts(rows, windows, dur, meta=None):
                            'expected', 'text')} for e in events]
     meta['activity_source'] = source
 
+    unknown = frozenset((meta or {}).get('speaker_unknown') or [])
     n_win = max(1, int(dur // WIN) + (1 if dur % WIN else 0))
     feats, emissions = [], []
     for i in range(n_win):
         a, b = i * WIN, min((i + 1) * WIN, dur)
-        f = _window_features(rows, windows or [], a, b)
+        f = _window_features(rows, windows or [], a, b, unknown)
         priors, _ = _instruction_priors(events, (a + b) / 2)
         feats.append(f)
         emissions.append(_emission(f, priors))

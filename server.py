@@ -42,12 +42,15 @@ app = FastAPI(title="课堂智能分析")
 
 TASKS = {}
 _QUEUE = queue.Queue()
+_LOCK = threading.RLock()  # 保护 TASKS 状态迁移与快照（请求线程 vs worker）
 
 
 def _save_tasks():
     try:
         from pipeline.io_utils import atomic_write_json
-        atomic_write_json(TASKS_FILE, list(TASKS.values())[-200:])
+        with _LOCK:
+            snapshot = [dict(t) for t in TASKS.values()][-200:]
+        atomic_write_json(TASKS_FILE, snapshot)
     except Exception as e:
         print(f"[server] 任务记录保存失败: {e}")
 
@@ -57,11 +60,24 @@ def _load_tasks():
         return
     try:
         with open(TASKS_FILE, encoding="utf-8") as f:
-            for t in json.load(f):
-                if t.get("status") in ("queued", "running"):
-                    t["status"] = "error"
-                    t["error"] = "服务重启中断，请重试"
-                TASKS[t["id"]] = t
+            records = json.load(f)
+        skipped = 0
+        for t in records if isinstance(records, list) else []:
+            # 逐条校验：一条坏记录不拖垮全部任务列表
+            if not isinstance(t, dict) or not t.get("id") or not t.get("path"):
+                skipped += 1
+                continue
+            t.setdefault("filename", os.path.basename(t["path"]))
+            t.setdefault("ts", 0)
+            t.setdefault("percent", 0)
+            t.setdefault("error", "")
+            t.setdefault("report_id", None)
+            if t.get("status") in ("queued", "running"):
+                t["status"] = "error"
+                t["error"] = "服务重启中断，请重试"
+            TASKS[t["id"]] = t
+        if skipped:
+            print(f"[server] tasks.json 跳过 {skipped} 条坏记录")
     except Exception as e:
         # 损坏文件备份保留供人工恢复，不静默吞掉让任务记录凭空消失
         backup = TASKS_FILE + f".corrupt-{int(time.time())}"
@@ -75,26 +91,42 @@ def _load_tasks():
 def _worker():
     import sys
     sys.stdout.reconfigure(encoding="utf-8")
-    from run_all import run as run_pipeline
     while True:
         tid = _QUEUE.get()
-        t = TASKS.get(tid)
-        if t is None:
-            continue
-        t.update(status="running", percent=0)
-        _save_tasks()
-
-        def cb(d):
-            t.update(percent=int(d.get("pct") or 0))
-
         try:
-            vid = run_pipeline(t["path"], progress=cb)
-            t.update(status="done", percent=100, report_id=vid)
+            with _LOCK:
+                t = TASKS.get(tid)
+                if t is None or t.get("status") != "queued":
+                    continue  # 已被删除/状态已变，不拿旧引用开跑
+                t.update(status="running", percent=0)
+            _save_tasks()
+
+            def cb(d):
+                try:
+                    pct = int(float(d.get("pct") or 0))
+                except (TypeError, ValueError):
+                    return
+                with _LOCK:
+                    if tid in TASKS:
+                        TASKS[tid]["percent"] = max(0, min(100, pct))
+
+            try:
+                from run_all import run as run_pipeline
+                vid = run_pipeline(t["path"], progress=cb)
+                with _LOCK:
+                    if tid in TASKS:
+                        TASKS[tid].update(status="done", percent=100, report_id=vid)
+            except Exception as e:
+                with _LOCK:
+                    if tid in TASKS:
+                        TASKS[tid].update(status="error", error=str(e)[:300])
+                print(f"[task {tid}] 失败: {e}")
+            _save_tasks()
         except Exception as e:
-            t.update(status="error", error=str(e)[:300])
-            print(f"[task {tid}] 失败: {e}")
-        _save_tasks()
-        _QUEUE.task_done()
+            # worker 永不退出：任何意外只影响当前任务，队列继续
+            print(f"[worker] 意外异常（任务 {tid}）: {e}")
+        finally:
+            _QUEUE.task_done()
 
 
 threading.Thread(target=_worker, daemon=True).start()
@@ -105,10 +137,15 @@ _load_tasks()
 
 def _save_name(filename):
     name = os.path.basename(filename or "video.mp4").replace("\\", "_").replace("/", "_")
-    ext = os.path.splitext(name)[1].lower()
+    stem, ext = os.path.splitext(name)
+    ext = ext.lower()
     if ext not in ALLOWED_EXT:
         return None
-    return name
+    stem = stem.strip(" .")[:100] or "video"  # 超长名/Windows 保留名防护
+    if stem.upper() in ("CON", "PRN", "AUX", "NUL") or \
+            (len(stem) == 4 and stem[:3].upper() in ("COM", "LPT") and stem[3].isdigit()):
+        stem = "_" + stem
+    return stem + ext
 
 
 @app.post("/video/api/uploads")
@@ -128,15 +165,22 @@ async def uploads(request: Request, filename: str = "", attach_to: str = ""):
     tmp = os.path.join(MEDIA, f"_tmp_{uuid.uuid4().hex[:8]}{ext}")
     sha = _hl.sha256()
     size = 0
-    with open(tmp, "wb") as w:
-        async for chunk in request.stream():
-            size += len(chunk)
-            if size > MAX_UPLOAD:
-                w.close()
-                os.remove(tmp)
-                return JSONResponse({"detail": "单个视频不能超过 2GB"}, status_code=413)
-            sha.update(chunk)
-            w.write(chunk)
+    try:
+        with open(tmp, "wb") as w:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_UPLOAD:
+                    return JSONResponse({"detail": "单个视频不能超过 2GB"},
+                                        status_code=413)
+                sha.update(chunk)
+                w.write(chunk)
+    except Exception:
+        # 客户端断开/取消/磁盘满：不留 _tmp_ 残骸填盘
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     if size == 0:
         os.remove(tmp)
         return JSONResponse({"detail": "上传内容为空"}, status_code=400)
@@ -153,25 +197,32 @@ async def uploads(request: Request, filename: str = "", attach_to: str = ""):
         os.remove(tmp)
         return JSONResponse({"detail": "无法读取视频"}, status_code=400)
     if attach_to:
-        os.replace(tmp, dst)
+        # 校验全部通过后才落盘：校验失败绝不删已存在的同内容原片
+        if not _safe_id(attach_to):
+            os.remove(tmp)
+            return JSONResponse({"detail": "报告标识无效"}, status_code=400)
         p = _report_json(attach_to)
         if p is None:
-            os.remove(dst)
+            os.remove(tmp)
             return JSONResponse({"detail": "报告不存在"}, status_code=404)
-        from run_all import _duration as _dur2
-        dur = _dur2(dst)
         if abs(dur - (p.get("dur") or 0)) > 3:
-            os.remove(dst)
+            os.remove(tmp)
             return JSONResponse({"detail": f"视频时长不符（{int(dur // 60)}分{int(dur % 60)}秒，报告为 {int((p.get('dur') or 0) // 60)}分{int((p.get('dur') or 0) % 60)}秒），请确认是同一节课原片。"}, status_code=400)
-        p["name"] = name
-        p["src"] = f"media/{name}"
-        with open(os.path.join(REPORTS, f"{attach_to}.json"), "w", encoding="utf-8") as f:
-            json.dump(p, f, ensure_ascii=False)
+        if not os.path.exists(dst):
+            os.replace(tmp, dst)
+        else:
+            os.remove(tmp)
+        from urllib.parse import quote as _quote
+        p["name"] = os.path.basename(dst)
+        p["src"] = f"media/{_quote(os.path.basename(dst))}"
         from build_report import build
-        build(p, dst)
+        build(p, dst)  # build 失败则 JSON 不动，不留半更新状态
+        from pipeline.io_utils import atomic_write_json
+        atomic_write_json(os.path.join(REPORTS, f"{attach_to}.json"), p)
         return {"report_id": attach_to}
     # 内容指纹幂等：同内容视频已出报告 → 直接返回，不重复解析
-    vid = __import__("hashlib").md5(os.path.basename(dst).encode()).hexdigest()[:32]
+    # 与 run_all 的 vid 算法一致：sha256(文件名+内容哈希)
+    vid = _hl.sha256((os.path.basename(dst) + sha.hexdigest()).encode()).hexdigest()[:32]
     if os.path.exists(os.path.join(REPORTS, f"{vid}.json")):
         os.remove(tmp)
         return {"report_id": vid, "cached": True}
@@ -180,8 +231,17 @@ async def uploads(request: Request, filename: str = "", attach_to: str = ""):
     else:
         os.remove(tmp)          # 同内容文件已在（解析中/上次未出报告），复用现有文件
     tid = uuid.uuid4().hex[:32]
-    TASKS[tid] = {"id": tid, "path": dst, "filename": os.path.basename(dst), "status": "queued",
-                  "percent": 0, "error": "", "report_id": None, "ts": time.time()}
+    with _LOCK:
+        TASKS[tid] = {"id": tid, "path": dst, "filename": os.path.basename(dst),
+                      "status": "queued", "percent": 0, "error": "",
+                      "report_id": None, "ts": time.time()}
+        # 内存里也裁剪（落盘只存 200 条，字典本身此前无上限增长）
+        if len(TASKS) > 500:
+            done = sorted((t for t in TASKS.values()
+                           if t["status"] in ("done", "error")),
+                          key=lambda t: t.get("ts") or 0)
+            for t in done[:len(TASKS) - 500]:
+                TASKS.pop(t["id"], None)
     _save_tasks()
     _QUEUE.put(tid)
     return {"id": tid}
@@ -189,20 +249,27 @@ async def uploads(request: Request, filename: str = "", attach_to: str = ""):
 
 @app.get("/video/api/jobs")
 def api_jobs():
-    lst = sorted(TASKS.values(), key=lambda t: t["ts"], reverse=True)[:50]
-    return [{"id": t["id"], "filename": t["filename"], "status": t["status"],
+    with _LOCK:
+        snapshot = [dict(t) for t in TASKS.values()]
+    lst = sorted(snapshot, key=lambda t: t.get("ts") or 0, reverse=True)[:50]
+    return [{"id": t["id"], "filename": t.get("filename") or "", "status": t["status"],
              "percent": int(t.get("percent") or 0), "error": t.get("error") or "",
              "report_id": t.get("report_id")} for t in lst]
 
 
 @app.post("/video/api/jobs/{tid}/retry")
 def retry_job(tid: str):
-    t = TASKS.get(tid)
-    if t is None:
-        return JSONResponse({"detail": "任务不存在"}, status_code=404)
-    if t["status"] not in ("error", "done"):
-        return JSONResponse({"detail": "任务进行中，无法重试"}, status_code=400)
-    t.update(status="queued", percent=0, error="", report_id=None)
+    with _LOCK:
+        t = TASKS.get(tid)
+        if t is None:
+            return JSONResponse({"detail": "任务不存在"}, status_code=404)
+        if t["status"] not in ("error", "done"):
+            return JSONResponse({"detail": "任务进行中，无法重试"}, status_code=400)
+        if not t.get("path") or not os.path.exists(t["path"]):
+            return JSONResponse({"detail": "原片已不存在，无法重新分析，请重新上传"},
+                                status_code=400)
+        # 不清 report_id：重跑失败时旧报告仍可达，不成孤儿
+        t.update(status="queued", percent=0, error="")
     _save_tasks()
     _QUEUE.put(tid)
     return {"ok": True}
@@ -319,42 +386,44 @@ def _sweep_leftovers():
 @app.delete("/video/api/jobs/{tid}")
 def delete_job(tid: str):
     """删除任务记录；运行中不可删；已完成连带报告/缓存，排队/失败连带原片。"""
-    t = TASKS.get(tid)
-    if t is None:
-        return JSONResponse({"detail": "任务不存在"}, status_code=404)
-    if t["status"] == "running":
-        return JSONResponse({"detail": "任务正在分析，无法删除"}, status_code=409)
-    TASKS.pop(tid, None)
+    with _LOCK:
+        t = TASKS.get(tid)
+        if t is None:
+            return JSONResponse({"detail": "任务不存在"}, status_code=404)
+        if t["status"] == "running":
+            return JSONResponse({"detail": "任务正在分析，无法删除"}, status_code=409)
+        TASKS.pop(tid, None)
+        # 同 report_id 的兄弟任务一并清理，不留指向已删报告的死链
+        siblings = []
+        if t.get("report_id"):
+            siblings = [x["id"] for x in TASKS.values()
+                        if x.get("report_id") == t["report_id"]]
+            for sid in siblings:
+                TASKS.pop(sid, None)
+        shared = bool(t.get("path")) and any(
+            x.get("path") == t["path"] for x in TASKS.values())
     _save_tasks()
     report_deleted = False
     if t["status"] == "done" and t.get("report_id"):
-        _delete_report_files(t["report_id"], delete_media=True,
-                             media_path=t.get("path"))
+        _delete_report_files(t["report_id"], delete_media=not shared,
+                             media_path=None if shared else t.get("path"))
         report_deleted = True
-    elif t.get("path"):
-        # 排队/失败任务此前只删记录，原片留在 data/media 成孤儿
+    elif t.get("path") and not shared:
+        # 排队/失败任务此前只删记录，原片留在 data/media 成孤儿；
+        # 但同内容多任务共享原片时不删，免得弄坏另一个任务
         _purge_async([t["path"]])
     return {"ok": True, "report_deleted": report_deleted}
 
 
 def _media_candidates(name, media_path=None):
-    """原片的全部可能位置：任务 path、data/media、data/reports/media，
-    以及带内容指纹后缀（stem_<8位hex>.ext）的同名变体——报告 name 与
-    实际落盘文件名不一致时（关联原片流程）旧版会漏删这两份拷贝。"""
-    import re
+    """原片的全部可能位置：任务 path、data/media、data/reports/media
+    三处的同名确切文件。"""
+    # 只删确切文件：按 base 扫全部指纹变体会误删同名不同内容的其他课原片
+    # （lesson_aaaaaaaa 与 lesson_bbbbbbbb 是两节不同的课）
     cands = [media_path] if media_path else []
-    if not name:
-        return cands
-    stem, ext = os.path.splitext(name)
-    base = re.sub(r"_[0-9a-f]{8}$", "", stem)
-    for d in (MEDIA, os.path.join(REPORTS, "media")):
-        cands.append(os.path.join(d, name))
-        if os.path.isdir(d):
-            for f in os.listdir(d):
-                fstem, fext = os.path.splitext(f)
-                if fext.lower() == ext.lower() and re.fullmatch(
-                        re.escape(base) + r"(_[0-9a-f]{8})?", fstem):
-                    cands.append(os.path.join(d, f))
+    if name:
+        for d in (MEDIA, os.path.join(REPORTS, "media")):
+            cands.append(os.path.join(d, name))
     return list(dict.fromkeys(cands))
 
 
@@ -388,17 +457,21 @@ def delete_report(rid: str, delete_media: bool = True):
     """删除历史报告及其缓存；delete_media=1（默认）同时删除上传原片。"""
     if not _safe_id(rid):
         return JSONResponse({"detail": "报告标识无效"}, status_code=400)
-    if _report_json(rid) is None and not os.path.exists(os.path.join(REPORTS, f"{rid}.html")):
+    # 坏 JSON 报告也要能删（此前 _report_json 抛错/返回 None 时删不掉）
+    if not (os.path.exists(os.path.join(REPORTS, f"{rid}.json"))
+            or os.path.exists(os.path.join(REPORTS, f"{rid}.html"))):
         return JSONResponse({"detail": "报告不存在"}, status_code=404)
-    # 先清任务记录再删文件，列表立刻干净
-    media_paths = [t.get("path") for t in TASKS.values()
-                   if t.get("report_id") == rid and t.get("path")]
-    for tid in [t["id"] for t in TASKS.values() if t.get("report_id") == rid]:
-        TASKS.pop(tid, None)
+    with _LOCK:
+        media_paths = [t.get("path") for t in TASKS.values()
+                       if t.get("report_id") == rid and t.get("path")]
+        for tid in [t["id"] for t in TASKS.values() if t.get("report_id") == rid]:
+            TASKS.pop(tid, None)
+        shared = any(t.get("path") in media_paths for t in TASKS.values())
     _save_tasks()
-    removed = _delete_report_files(rid, delete_media=delete_media,
-                                   media_path=media_paths[0] if media_paths else None)
-    if len(media_paths) > 1:
+    removed = _delete_report_files(
+        rid, delete_media=delete_media and not shared,
+        media_path=media_paths[0] if media_paths and not shared else None)
+    if delete_media and not shared and len(media_paths) > 1:
         removed += _purge_async(media_paths[1:])
     return {"ok": True, "removed": removed}
 
@@ -409,11 +482,17 @@ _sweep_leftovers()
 # ---------------- 报告接口 ----------------
 
 def _report_json(rid):
+    if not _safe_id(rid):
+        return None  # 路径穿越防护：所有报告入口统一校验
     path = os.path.join(REPORTS, f"{rid}.json")
     if not os.path.exists(path):
         return None
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        print(f"[server] 报告 JSON 损坏 {rid}: {e}")
+        return None
 
 
 _REPORT_CACHE = {}  # path -> (mtime_ns, size, entry)；轮询刷新不再全量解析
@@ -468,25 +547,36 @@ def api_report(rid: str):
 
 @app.put("/video/api/reports/{rid}")
 async def save_report(rid: str, req: Request):
-    current = _report_json(rid)
-    if current is None:
-        return JSONResponse({"detail": "报告不存在"}, status_code=404)
-    data = await req.json()
+    if not _safe_id(rid):
+        return JSONResponse({"detail": "报告标识无效"}, status_code=400)
+    clen = req.headers.get("content-length")
+    if clen and clen.isdecimal() and int(clen) > 20 * 1024 * 1024:
+        return JSONResponse({"detail": "修订内容过大"}, status_code=413)
+    try:
+        data = await req.json()
+    except Exception:
+        return JSONResponse({"detail": "请求不是合法 JSON"}, status_code=400)
     if not isinstance(data, dict) or data.get("online_id") != rid:
         return JSONResponse({"detail": "报告标识不匹配"}, status_code=400)
-    if data.get("online_version", 0) != current.get("online_version", 0):
-        return JSONResponse({"detail": "报告已被其他人修改，请刷新后重试"}, status_code=409)
-    data["online_version"] = current.get("online_version", 0) + 1
-    # Regenerate HTML too: opening a saved report must show the saved revisions.
-    from build_report import build
-    build(data)
-    with open(os.path.join(REPORTS, f"{rid}.json"), "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    with _LOCK:  # 读版本-校验-写在锁内，乐观锁才有效
+        current = _report_json(rid)
+        if current is None:
+            return JSONResponse({"detail": "报告不存在"}, status_code=404)
+        if data.get("online_version", 0) != current.get("online_version", 0):
+            return JSONResponse({"detail": "报告已被其他人修改，请刷新后重试"},
+                                status_code=409)
+        data["online_version"] = current.get("online_version", 0) + 1
+        from build_report import build
+        build(data)
+        from pipeline.io_utils import atomic_write_json
+        atomic_write_json(os.path.join(REPORTS, f"{rid}.json"), data)
     return {"version": data["online_version"]}
 
 
 @app.get("/video/report/{rid}", response_class=HTMLResponse)
 def report_page(rid: str):
+    if not _safe_id(rid):
+        return HTMLResponse("<h3>报告不存在</h3>", status_code=404)
     path = os.path.join(REPORTS, f"{rid}.html")
     if not os.path.exists(path):
         return HTMLResponse("<h3>报告不存在</h3>", status_code=404)
@@ -507,7 +597,13 @@ def media(name: str):
             path = alt
         else:
             return JSONResponse({"detail": "not found"}, status_code=404)
-    return FileResponse(path, media_type="video/mp4", filename=os.path.basename(name))
+    _types = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
+              ".webm": "video/webm", ".mkv": "video/x-matroska",
+              ".avi": "video/x-msvideo", ".flv": "video/x-flv", ".ts": "video/mp2t"}
+    ext = os.path.splitext(path)[1].lower()
+    return FileResponse(path, media_type=_types.get(ext, "video/mp4"),
+                        filename=os.path.basename(name),
+                        content_disposition_type="inline")
 
 
 _UPLOAD_HTML = os.path.join(_ROOT, "web", "upload.html")

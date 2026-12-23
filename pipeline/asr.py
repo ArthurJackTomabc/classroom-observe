@@ -105,8 +105,10 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
             det, prob, _all = model.detect_language(
                 audio=audio[:16000 * 120], vad_filter=True,
                 language_detection_segments=8)
-            language = "en" if det.startswith("en") else "zh"
-            print(f"[asr] 预检语言 {det} (置信 {prob:.2f}) → {language}")
+            # 非中英文保留原语言解码（日/韩/法语课不强制中文+数学热词），
+            # 报告侧词表按 zh/en 兜底
+            language = det if det not in ("zh", "en") else det
+            print(f"[asr] 预检语言 {det} (置信 {prob:.2f})")
         except Exception as e:
             print(f"[asr] 语言预检失败（{e}），转写时自动检测")
             language = None

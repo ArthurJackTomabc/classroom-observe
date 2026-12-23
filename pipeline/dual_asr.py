@@ -16,25 +16,27 @@ _MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "..", "models", "sherpa-onnx-paraformer-zh-small-2024-03-09")
 
 
+_REC = None
+
+
 def _recognizer():
+    global _REC
+    if _REC is not None:
+        return _REC
     import sherpa_onnx
-    return sherpa_onnx.OfflineRecognizer.from_paraformer(
+    _REC = sherpa_onnx.OfflineRecognizer.from_paraformer(
         paraformer=os.path.join(_MODEL_DIR, "model.int8.onnx"),
         tokens=os.path.join(_MODEL_DIR, "tokens.txt"),
         num_threads=4,
         sample_rate=16000,
         feature_dim=80,
     )
+    return _REC
 
 
 def _read_wav(path):
-    import wave
-    with wave.open(path, "rb") as w:
-        if w.getframerate() != 16000 or w.getnchannels() != 1:
-            raise ValueError(
-                f"需 16k mono wav，实际 {w.getframerate()}Hz/{w.getnchannels()}声道")
-        import numpy as np
-        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    from pipeline.vad import read_wav
+    return read_wav(path)
 
 
 def _decode_ranges(rec, y, ranges):
@@ -65,13 +67,13 @@ def transcribe_segments(wav_path, segs, out_json, progress=None):
             print(f"[dual-asr] 缓存损坏（{e}），重新计算")
     rec = _recognizer()
     y = _read_wav(wav_path)
-    out = []
+    out = [None] * len(segs)  # 按原始索引落位，fuse 按下标对齐
     t0 = time.time()
     streams = []
     for i, (a, b, _t) in enumerate(segs):
         i0, i1 = max(int((a - 0.12) * 16000), 0), min(int((b + 0.12) * 16000), len(y))
         if i1 - i0 < 1600:
-            out.append({"a": a, "b": b, "text": ""})
+            out[i] = {"a": a, "b": b, "text": ""}
             continue
         s = rec.create_stream()
         s.accept_waveform(16000, y[i0:i1])
@@ -81,8 +83,7 @@ def transcribe_segments(wav_path, segs, out_json, progress=None):
     for s in streams:
         rec.decode_streams([s[3]])
     for i, a, b, s in streams:
-        out.append({"a": a, "b": b, "text": s.result.text.strip()})
-    out.sort(key=lambda d: d["a"])
+        out[i] = {"a": a, "b": b, "text": s.result.text.strip()}
     from pipeline.io_utils import atomic_write_json
     atomic_write_json(out_json, out)
     print(f"[dual-asr] Paraformer 完成 {len(out)} 段, 耗时 {time.time() - t0:.0f}s")

@@ -29,7 +29,7 @@ def test_report_save_and_range():
             assert response.status_code == 200 and response.json()['version'] == 1
             assert 'revised' in client.get('/video/report/abc').text
             assert client.put('/video/api/reports/abc', json=payload).status_code == 409
-            assert client.put('/video/api/reports/notfound', json=payload).status_code == 404
+            assert client.put('/video/api/reports/notfound', json=payload).status_code == 400  # 非 hex id 直接拒绝（路径穿越防护）
             r = client.get('/video/media/lesson.mp4', headers={'Range': 'bytes=2-5'})
             assert r.status_code == 206 and r.content == b'2345', (r.status_code, r.content)
 
@@ -101,7 +101,8 @@ def test_delete_report_and_job():
             assert not suffixed.exists()  # 经任务 path 删除带后缀原片
             assert not (media / 'lesson.mp4').exists()  # 报告 name 原片一并清理
             assert 'j4' not in server.TASKS
-            # 无任务记录时，带指纹后缀的媒体变体与 reports/media 拷贝也不能漏
+            # 无任务记录时不按 base 扫指纹变体：同名不同指纹可能是另一节课，
+            # 宁可留孤儿（find_orphans 清理）也不误删别人的原片
             (reports / 'abc.json').write_text(json.dumps(payload), encoding='utf-8')
             (media / 'lesson_0123abcd.mp4').write_bytes(b'x')
             (reports / 'media').mkdir(exist_ok=True)
@@ -111,8 +112,8 @@ def test_delete_report_and_job():
             r = client.delete('/video/api/reports/abc')
             assert r.status_code == 200
             assert server._wait_purges(5)
-            assert not (media / 'lesson_0123abcd.mp4').exists()
-            assert not (reports / 'media' / 'lesson_0123abcd.mp4').exists()
+            assert (media / 'lesson_0123abcd.mp4').exists()
+            assert (reports / 'media' / 'lesson_0123abcd.mp4').exists()
             assert not (cache / 'abc.rows.json').exists()
             assert not (cache / 'abc.wav.ver').exists()
             # 无 .deleting-* 残留

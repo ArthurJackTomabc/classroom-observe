@@ -80,25 +80,31 @@ def run(video_path, attach_media=True, progress=None):
                 progress({'stage': name, 'pct': round(base + span * max(0.0, min(1.0, v)), 1)})
         return cb
 
-    vid = hashlib.md5(os.path.basename(video_path).encode()).hexdigest()[:32]
     name = os.path.basename(video_path)
     os.makedirs(CACHE, exist_ok=True)
     os.makedirs(REPORTS, exist_ok=True)
+    # 报告 id 绑文件名+内容：同名不同课不再互相覆盖报告
+    h = hashlib.sha256()
+    with open(video_path, "rb") as source:
+        for chunk in iter(lambda: source.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    vid = hashlib.sha256((name + h.hexdigest()).encode()).hexdigest()[:32]
+    def _stamp(path):
+        try:
+            st = os.stat(path)
+            return (os.path.basename(path), st.st_size, int(st.st_mtime))
+        except OSError:
+            return (os.path.basename(path), None, None)
+    settings = (C.CACHE_VERSION, C.whisper_model_path(), C.WHISPER_DEVICE,
+                C.WHISPER_COMPUTE, C.WHISPER_BEAM, C.YOLO_MODEL, C.YOLO_IMGSZ,
+                C.YOLO_CONF, C.FRAME_FPS, C.ENHANCE, C.TEACHER_ZONE_Y,
+                _stamp(C.CAMPP_MODEL))
+    cache_key = hashlib.sha256((h.hexdigest() + repr(settings)).encode()).hexdigest()
     wav = os.path.join(CACHE, f"{vid}.wav")
     frames_dir = os.path.join(CACHE, f"{vid}_frames")
     asr_json = os.path.join(CACHE, f"{vid}.asr.json")
     vis_json = os.path.join(CACHE, f"{vid}.vision.json")
     pay_json = os.path.join(REPORTS, f"{vid}.json")
-
-    # Bind all intermediate caches to input bytes and configuration, not just filename.
-    h = hashlib.sha256()
-    with open(video_path, "rb") as source:
-        for chunk in iter(lambda: source.read(4 * 1024 * 1024), b""):
-            h.update(chunk)
-    settings = (C.CACHE_VERSION, C.WHISPER_MODEL, C.WHISPER_DEVICE, C.WHISPER_COMPUTE,
-                C.WHISPER_BEAM, C.YOLO_MODEL, C.YOLO_IMGSZ, C.YOLO_CONF,
-                C.FRAME_FPS, C.ENHANCE, C.CAMPP_MODEL)
-    cache_key = hashlib.sha256((h.hexdigest() + repr(settings)).encode()).hexdigest()
     dur = _duration(video_path)
     print(f"[run] 视频 {name}, 时长 {dur / 60:.1f} min, id={vid}")
 
@@ -128,9 +134,22 @@ def run(video_path, attach_media=True, progress=None):
         (cache_key + C.ZH_ASR + os.path.basename(C.SENSEVOICE_DIR)).encode()
     ).hexdigest()
     lang = None
+    cached_asr = None
     if _cache_ok(asr_json, asr_key):
-        cached_asr = _json_load(asr_json)
-        segs, lang = cached_asr["segments"], cached_asr["lang"]
+        try:
+            cached_asr = _json_load(asr_json)
+            if not isinstance(cached_asr.get("segments"), list):
+                raise ValueError("segments 缺失")
+        except Exception as e:
+            print(f"[run] ASR 缓存损坏（{e}），删除重算: {asr_json}")
+            cached_asr = None
+            for p in (asr_json, asr_json + ".ver"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    if cached_asr is not None:
+        segs, lang = cached_asr["segments"], cached_asr.get("lang")
         asr_engine = cached_asr.get("engine", "whisper")
         print(f"[run] ASR 缓存 {len(segs)} 段（{asr_engine}）")
     else:
@@ -164,6 +183,7 @@ def run(video_path, attach_media=True, progress=None):
     #    中文课 SenseVoice 主引擎时用 SenseVoice 补（文本质量高于
     #    Paraformer-small），失败回退 Paraformer；英语课用 whisper 自身补
     recovered = 0
+    segs_failed = int(getattr(segs, 'failed', 0) or 0)
     try:
         if lang == "zh":
             extra = None
@@ -177,7 +197,9 @@ def run(video_path, attach_media=True, progress=None):
         else:
             extra = asr.recover_gaps_whisper(wav, segs, lang=lang)
         if extra:
+            _failed = int(getattr(segs, 'failed', 0) or 0)
             segs = sorted(list(segs) + extra, key=lambda r: r[0])
+            segs_failed = _failed
             recovered = len(extra)
             print(f"[run] 补段 {recovered} 段，合并后 {len(segs)} 段")
     except Exception as e:
@@ -197,31 +219,48 @@ def run(video_path, attach_media=True, progress=None):
         ).hexdigest()
         if not _cache_ok(dual_json, dual_key) and os.path.exists(dual_json):
             os.remove(dual_json)
-        dual = dual_asr.transcribe_segments(wav, segs, dual_json,
-                                            progress=stage('二次转写', 60, 8))
-        _cache_mark(dual_json, dual_key)
+        try:
+            dual = dual_asr.transcribe_segments(wav, segs, dual_json,
+                                                progress=stage('二次转写', 60, 8))
+            _cache_mark(dual_json, dual_key)
+        except Exception as e:
+            # dual 只是交叉验证，Paraformer 缺失/损坏不得拖垮整节课
+            print(f"[run] 双引擎交叉验证不可用（{e}），跳过")
+            dual = None
     else:
         dual = None
     rows, meta = fuse.tag_rows(segs, clusters, dual, lang=lang, speaker_info=spk_info)
     meta['speaker'] = spk_info
     meta['recovered'] = recovered
     meta['asr_engine'] = asr_engine
-    meta['asr_failed_segments'] = int(getattr(segs, 'failed', 0) or 0)
+    meta['asr_failed_segments'] = segs_failed
     print(f"[run] rows {len(rows)} 段, 教师 {sum(1 for r in rows if r[3])}, "
           f"语言 {meta['lang']}, 双引擎一致率 {meta['agree']}")
 
     # 5. 画面识别（抽帧 → 每 2s 窗口）
     # 画面逻辑版本独立进键：改姿态判定只失效画面缓存，不连带 ASR/抽帧逻辑之外
-    vis_key = hashlib.sha256((cache_key + 'vision-v4-write2tier').encode()).hexdigest()
-    if not _cache_ok(frames_dir, vis_key):
-        import shutil
-        shutil.rmtree(frames_dir, ignore_errors=True)
-        extract.extract_frames(video_path, frames_dir, fps=C.FRAME_FPS)
-        _cache_mark(frames_dir, vis_key)
+    vis_key = hashlib.sha256((cache_key + 'vision-v5-topynowrist').encode()).hexdigest()
+    vis = None
     if _cache_ok(vis_json, vis_key):
-        vis = _json_load(vis_json)
-        print(f"[run] 画面指标使用缓存 {len(vis['windows'])} 窗口")
-    else:
+        try:
+            vis = _json_load(vis_json)
+            if not isinstance(vis.get("windows"), list):
+                raise ValueError("windows 缺失")
+            print(f"[run] 画面指标使用缓存 {len(vis['windows'])} 窗口")
+        except Exception as e:
+            print(f"[run] 画面缓存损坏（{e}），删除重算: {vis_json}")
+            vis = None
+            for p in (vis_json, vis_json + ".ver"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    if vis is None:
+        if not _cache_ok(frames_dir, vis_key):
+            import shutil
+            shutil.rmtree(frames_dir, ignore_errors=True)
+            extract.extract_frames(video_path, frames_dir, fps=C.FRAME_FPS)
+            _cache_mark(frames_dir, vis_key)
         vis = vision.analyze(frames_dir, dur, vis_json, progress=stage('画面识别', 68, 27))
         _cache_mark(vis_json, vis_key)
     windows = vis["windows"]
@@ -236,7 +275,9 @@ def run(video_path, attach_media=True, progress=None):
     # 6. 融合 → payload
     stage('融合报告', 95, 5)(0.5)
     acts = fuse.build_acts(rows, windows, dur, meta)
-    payload = fuse.build_payload(name, dur, rows, acts, vid, f"media/{name}", meta)
+    from urllib.parse import quote as _quote
+    payload = fuse.build_payload(name, dur, rows, acts, vid,
+                                 f"media/{_quote(name)}", meta)
     _json_dump(payload, pay_json)
     stat = {}
     for a in acts:

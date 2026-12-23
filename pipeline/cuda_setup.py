@@ -7,13 +7,14 @@ import glob
 import os
 
 _DIRS = []
+_HANDLES = []  # add_dll_directory 句柄必须保活，GC 会撤销注册
 
 
 def _add(d):
     if d in _DIRS:
         return
     try:
-        os.add_dll_directory(d)
+        _HANDLES.append(os.add_dll_directory(d))
     except (AttributeError, OSError):
         pass
     os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")

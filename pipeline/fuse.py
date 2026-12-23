@@ -157,7 +157,15 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
     speaker_info: assign_speakers_ex 的 info；CAM++ 且教师占比高时视为可信声纹，
     关闭激进的文本回捞（v2 回捞会把学生齐读/回答误标成教师）。
     """
+    if len(clusters) != len(segments):
+        # zip 静默截断会让段无声消失；长度不一致补待核或截断并显式告警
+        print(f"[fuse] clusters({len(clusters)}) 与 segments({len(segments)}) "
+              "长度不一致，补待核对齐")
+        clusters = list(clusters) + [-1] * (len(segments) - len(clusters))
+        clusters = clusters[:len(segments)]
     lang = lang or detect_lang(segments)
+    if lang not in WORDS:
+        lang = 'zh'
     W = WORDS[lang]
     rows = []
     for i, ((a, b, text), cl) in enumerate(zip(segments, clusters)):
@@ -170,17 +178,21 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
         rows.append([round(a, 2), round(b, 2), text, is_teacher, q, lg])
     trust = bool(speaker_info and speaker_info.get('backend') == 'campp'
                  and (speaker_info.get('teacher_ratio') or 0) >= 0.55)
-    _rescue_cluster(rows, clusters, lang, dual)
+    _rescue_cluster(rows, clusters, lang, dual, trust_voiceprint=trust)
     agree = _rescue_teacher(rows, lang, dual, trust_voiceprint=trust)
     n_t = sum(1 for r in rows if r[3])
     meta = {'lang': lang,
-            'dual': {i: (dual[i]['text'] if isinstance(dual[i], dict) else dual[i])
-                     for i in range(len(dual))} if dual else {},
+            'dual': ({i: (dual[i]['text'] if isinstance(dual[i], dict) else dual[i])
+                      for i in range(len(dual))} if isinstance(dual, list)
+                     else {int(k): (v['text'] if isinstance(v, dict) else v)
+                           for k, v in dual.items()
+                           if str(k).lstrip('-').isdigit()} if dual else {}),
             'agree': agree,
             'n_teacher': n_t,
             'n_student': len(rows) - n_t,
             'voiceprint_trusted': trust,
-            'speaker_unknown': [i for i, cl in enumerate(clusters) if cl == -1]}
+            'speaker_unknown': [i for i, cl in enumerate(clusters)
+                                if cl == -1 and not rows[i][3]]}
     return rows, meta
 
 
@@ -194,10 +206,11 @@ def _dual_texts(rows, dual, i):
     return rows[i][2], t2
 
 
-def _rescue_cluster(rows, clusters, lang, dual):
-    """簇级回捞：声纹把同一教师拆成多簇时，非教师簇若大比例含教师口吻/讲解
-    特征（≥50% 且 ≥3 段），整簇回捞为教师。比逐段回捞更稳，短片段也适用。
-    学生齐读簇偶含“我们”但达不到半数讲解特征，不会被误捞。
+def _rescue_cluster(rows, clusters, lang, dual, trust_voiceprint=False):
+    """簇级回捞：声纹把同一教师拆成多簇时，非教师簇若大比例含教师强口吻
+    （≥50% 且 ≥3 段），整簇回捞为教师。
+    LECT 词表（我们/那么/所以…）学生汇报段段命中，绝不单独计数；
+    声纹可信时门槛再提高到 60%，避免把学生上台汇报整簇误捞为教师。
     """
     W = WORDS[lang]
     from collections import defaultdict
@@ -212,10 +225,11 @@ def _rescue_cluster(rows, clusters, lang, dual):
         for i in idxs:
             t1, t2 = _dual_texts(rows, dual, i)
             both = (t1 + ' ' + t2).lower()
-            if (_hit(both, W['T_STRONG'], lang) or _hit(both, W['LECT'], lang)
-                    or (_hit(both, W['T_SOFT'], lang) and len(both) >= 14)):
+            if _hit(both, W['T_STRONG'], lang):
                 n_t += 1
-        if n_t >= 3 and n_t / len(idxs) >= 0.5:
+            elif not trust_voiceprint and _hit(both, W['T_SOFT'], lang) and len(both) >= 14:
+                n_t += 1
+        if n_t >= 3 and n_t / len(idxs) >= (0.6 if trust_voiceprint else 0.5):
             for i in idxs:
                 rows[i][3] = True
                 t1, t2 = _dual_texts(rows, dual, i)

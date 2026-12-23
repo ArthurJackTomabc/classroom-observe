@@ -8,6 +8,8 @@ import sys
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(ROOT, "data", "media")
+TMP = os.path.join(OUT, "_en_test_tmp")  # 临时文件独立目录，清理不误伤用户文件
+os.makedirs(TMP, exist_ok=True)
 import imageio_ffmpeg
 FF = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -41,7 +43,7 @@ async def main():
     for i, (voice, text, gap) in enumerate(LINES):
         if voice == 'SIL':
             continue
-        tasks.append(synth(text, voice, os.path.join(OUT, f"seg{i:02d}.mp3")))
+        tasks.append(synth(text, voice, os.path.join(TMP, f"seg{i:02d}.mp3")))
     await asyncio.gather(*tasks)
 
 
@@ -50,33 +52,32 @@ print("TTS 段合成完成")
 
 concat = []
 for i, (voice, text, gap) in enumerate(LINES):
-    wav = os.path.join(OUT, f"seg{i:02d}.wav")
+    wav = os.path.join(TMP, f"seg{i:02d}.wav")
     if voice == 'SIL':
         subprocess.run([FF, "-y", "-loglevel", "error", "-f", "lavfi",
                         "-i", "anullsrc=r=16000:cl=mono", "-t", str(gap), wav], check=True)
     else:
-        subprocess.run([FF, "-y", "-loglevel", "error", "-i", os.path.join(OUT, f"seg{i:02d}.mp3"),
+        subprocess.run([FF, "-y", "-loglevel", "error", "-i", os.path.join(TMP, f"seg{i:02d}.mp3"),
                         "-ar", "16000", "-ac", "1", wav], check=True)
-    if gap > 0:
-        sil = os.path.join(OUT, f"sil{i:02d}.wav")
+    if gap > 0 and voice != 'SIL':  # SIL 段本身就是 gap 秒静音，不再翻倍
+        sil = os.path.join(TMP, f"sil{i:02d}.wav")
         subprocess.run([FF, "-y", "-loglevel", "error", "-f", "lavfi",
                         "-i", "anullsrc=r=16000:cl=mono", "-t", str(gap), sil], check=True)
         concat += [wav, sil]
     else:
         concat.append(wav)
 
-lst = os.path.join(OUT, "_en_list.txt")
+lst = os.path.join(TMP, "_en_list.txt")
 with open(lst, "w") as f:
     for w in concat:
         f.write(f"file '{w.replace(chr(92), '/')}'\n")
-raw = os.path.join(OUT, "en_test_raw.wav")
+raw = os.path.join(TMP, "en_test_raw.wav")
 subprocess.run([FF, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
                 "-i", lst, "-ar", "16000", "-ac", "1", raw], check=True)
 mp4 = os.path.join(OUT, "en_test.mp4")
 subprocess.run([FF, "-y", "-loglevel", "error", "-f", "lavfi",
                 "-i", "color=c=steelblue:s=640x360:r=1", "-i", raw,
                 "-shortest", "-c:v", "libx264", "-c:a", "aac", mp4], check=True)
-for f_ in os.listdir(OUT):
-    if f_.startswith(("seg", "sil", "_en")) or f_.endswith("_raw.wav"):
-        os.remove(os.path.join(OUT, f_))
+import shutil
+shutil.rmtree(TMP, ignore_errors=True)
 print("英语测试片 →", mp4)

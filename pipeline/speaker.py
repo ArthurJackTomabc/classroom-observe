@@ -30,15 +30,8 @@ def _mel2hz(m):
 
 
 def _read_wav(path):
-    import wave
-    with wave.open(path, "rb") as w:
-        if w.getframerate() != SR:
-            raise ValueError(f"需要 16kHz, 实际 {w.getframerate()}")
-        n_ch = w.getnchannels()
-        y = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
-    if n_ch > 1:
-        y = y.reshape(-1, n_ch).mean(axis=1)
-    return y.astype(np.float32) / 32768.0
+    from pipeline.vad import read_wav
+    return read_wav(path)
 
 
 def _logmel(seg, n_mels=80, frame_len=400, hop=160):
@@ -224,21 +217,26 @@ def _smooth_labels(segs, valid, labels, window=20.0):
     pos = {i: j for j, i in enumerate(valid)}
     for j, i in enumerate(valid):
         a, b = segs[i][0], segs[i][1]
-        neigh = []
+        left, right = [], []
         for k in range(j - 1, -1, -1):
             if a - segs[valid[k]][1] > window:
                 break
-            neigh.append(original[k])
+            left.append(original[k])
         for k in range(j + 1, len(valid)):
             if segs[valid[k]][0] - b > window:
                 break
-            neigh.append(original[k])
-        if len(neigh) < 5:
+            right.append(original[k])
+        neigh = left + right
+        if len(neigh) < 5 or not left or not right:
             continue
         from collections import Counter
         cnt = Counter(neigh)
         top, n_top = cnt.most_common(1)[0]
-        if top != original[j] and n_top >= 5 and n_top / len(neigh) >= 0.8:
+        # 两侧近邻都须以多数派为主：教师讲解中学生一句真实短回答
+        # （一侧学生一侧教师）不被翻掉
+        if (top != original[j] and n_top >= 5 and n_top / len(neigh) >= 0.8
+                and left.count(top) > len(left) / 2
+                and right.count(top) > len(right) / 2):
             labels[j] = top
     return labels
 
@@ -278,6 +276,7 @@ def assign_speakers_ex(wav_path, segs, n_clusters=2):
     if X is None or len(valid) < 6:
         print(f"[speaker] 有效段不足（{len(valid)}），全部标待核")
         return [-1] * len(segs), 0, {"backend": backend, "valid": len(valid)}
+    n_clusters = max(2, min(n_clusters, len(valid)))
     from sklearn.cluster import KMeans
     km = KMeans(n_clusters=n_clusters, n_init=10, random_state=0).fit(X)
     labels = km.labels_

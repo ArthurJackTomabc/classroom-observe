@@ -31,20 +31,28 @@ def _load_template():
 def build(payload, video_path=None):
     """payload → data/reports/<id>.html；video_path 提供时复制媒体到 media/。"""
     vid = payload["online_id"]
+    if not vid or not all(c in "0123456789abcdef" for c in str(vid)):
+        raise ValueError(f"报告 id 无效: {vid!r}")
     tpl = _load_template()
     js = json_text(payload)
-    html = re.sub(
+    html, n = re.subn(
         r'(<script id=payload type=application/json>).*?(</script>)',
         lambda m: m.group(1) + js + m.group(2),
         tpl, count=1, flags=re.S)
+    if n != 1:
+        # 占位符匹配失败绝不静默输出模板里的示例课报告
+        raise RuntimeError("报告模板 payload 占位符未找到，模板可能已被改动")
+    os.makedirs(REPORTS, exist_ok=True)
     out = os.path.join(REPORTS, f"{vid}.html")
-    with open(out, "w", encoding="utf-8") as f:
-        f.write(html)
+    from pipeline.io_utils import atomic_write_text
+    atomic_write_text(out, html)
     if video_path and os.path.exists(video_path):
         media_dir = os.path.join(REPORTS, "media")
         os.makedirs(media_dir, exist_ok=True)
         dst = os.path.join(media_dir, os.path.basename(video_path))
-        if not os.path.exists(dst):
+        # 同名不同内容（CLI 两次分析同名视频）必须覆盖，否则回放错视频
+        if (not os.path.exists(dst)
+                or os.path.getsize(dst) != os.path.getsize(video_path)):
             shutil.copyfile(video_path, dst)
     return out
 
