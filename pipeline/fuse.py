@@ -33,7 +33,8 @@ ZH = dict(
           '你想', '凭什么', '依据', '归纳', '总结一下', '有没有什么', '有没有发现',
           '有什么', '有什么不同', '有什么发现', '有什么规律', '有什么办法', '你觉得呢',
           '你认为呢', '你怎么看', '说说', '讲讲', '解释一下', '说明一下', '分析一下'],
-    GREET=['同学们好', '上课', '起立', '请坐', '下课', '再见', '大家好', '早上好', '下午好'],
+    GREET=['同学们好', '老师好', '老师早上好', '老师下午好', '老师再见', '同学们再见',
+           '上课', '起立', '请坐', '下课', '再见', '大家好', '早上好', '下午好'],
     PRAISE=['真棒', '很好', '太棒', '不错', '厉害', '掌声', '鼓掌', '聪明', '好极了', '表扬',
             '非常好', '特别好', '回答得好', '说得好', '完美', '出色', '加油'],
     EVAL=['回答', '正确', '不对', '答案', '说得', '判断', '得分', '总结', '对了', '错了',
@@ -68,7 +69,8 @@ EN = dict(
           'what happens if', 'can you describe', 'what if', 'do you agree', 'can you explain',
           'justify', 'prove', 'derive', 'what makes', 'how come', 'what causes'],
     GREET=['good morning', 'good afternoon', 'hello everyone', 'class begins', 'sit down',
-           'goodbye', 'see you next', 'hello class'],
+           'goodbye', 'see you next', 'hello class', 'good morning teacher',
+           'good afternoon teacher', 'hello teacher', 'goodbye teacher'],
     PRAISE=['well done', 'good job', 'excellent', 'wonderful', 'perfect', 'clap', 'bravo',
             'very good', 'great job', 'nice work', 'amazing'],
     EVAL=['correct', 'wrong', 'your answer', 'the answer is', 'check your', 'true or false',
@@ -127,15 +129,33 @@ def _tag_language(t1, t2, W, lang):
     if not both.strip():
         return -1
     scored = []
-    for idx, key in ((11, 'GREET'), (9, 'PRAISE'), (10, 'EVAL'), (7, 'GUIDE'), (8, 'FEEL')):
+    # 标签索引与 LABELS 对齐：问候语=12（11 是一般提问，曾误写 11
+    # 导致问候被统计成一般提问、问候语永远为零）
+    for idx, key in ((12, 'GREET'), (9, 'PRAISE'), (10, 'EVAL'), (7, 'GUIDE'), (8, 'FEEL')):
         scored.append((idx, _count_hits(both, W[key], lang)))
     best_idx, best_n = max(scored, key=lambda p: (p[1], _tie_break(p[0])))
     return best_idx if best_n > 0 else -1
 
 
 def _tie_break(idx):
-    # 平局优先级：鼓励(9) > 评价(10) > 问候(11) > 感受(8) > 引导(7)
-    return {9: 5, 10: 4, 11: 3, 8: 2, 7: 1}.get(idx, 0)
+    # 平局优先级：鼓励(9) > 评价(10) > 问候(12) > 感受(8) > 引导(7)
+    return {9: 5, 10: 4, 12: 3, 8: 2, 7: 1}.get(idx, 0)
+
+
+_STUDENT_GREET_ZH = re.compile(
+    r'^(老师好|老师早上好|老师下午好|老师再见|老师您好)[，。！!]*$')
+_STUDENT_GREET_EN = re.compile(
+    r'^(good (morning|afternoon)|hello|goodbye)[, ]+teacher[.!]*$', re.I)
+
+
+def _student_greeting(text, lang):
+    """学生齐声问候（起立“老师好”）：短句整段匹配才算，避免学生
+    发言中提到老师被误标。用语占比仍按教师段统计，此标签只在
+    转写列表与筛选里呈现这段问候。"""
+    t = re.sub(r'\s+', ' ', str(text)).strip()
+    if lang == 'en':
+        return bool(_STUDENT_GREET_EN.match(t))
+    return bool(_STUDENT_GREET_ZH.match(re.sub(r'\s+', '', t)))
 
 
 def _tag_question(t1, t2, W, lang):
@@ -174,7 +194,12 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
         if isinstance(t2, dict):
             t2 = t2.get('text', '')
         q = _tag_question(text, t2 or '', W, lang) if is_teacher else -1
-        lg = _tag_language(text, t2 or '', W, lang) if is_teacher else -1
+        if is_teacher:
+            lg = _tag_language(text, t2 or '', W, lang)
+            if lg == -1 and q >= 0:
+                lg = 11  # 一般提问（六类用语之一，无其他功能标签时）
+        else:
+            lg = 12 if _student_greeting(text, lang) else -1
         rows.append([round(a, 2), round(b, 2), text, is_teacher, q, lg])
     trust = bool(speaker_info and speaker_info.get('backend') == 'campp'
                  and (speaker_info.get('teacher_ratio') or 0) >= 0.55)

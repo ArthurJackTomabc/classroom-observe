@@ -27,8 +27,9 @@ def test_tag_language_scoring():
     # 长段含问候+鼓励：v1 固定优先级判问候(11)，v2 按命中数应判鼓励(9)（鼓励词更多）
     idx = fuse._tag_language("同学们好，真棒很好太棒", "", W, "zh")
     assert idx == 9, f"expected 9 got {idx}"
-    # 纯问候
-    assert fuse._tag_language("同学们好", "", W, "zh") == 11
+    # 纯问候（标签 12=问候语，11 是一般提问）
+    assert fuse._tag_language("同学们好", "", W, "zh") == 12
+    assert fuse._tag_language("上课，起立", "", W, "zh") == 12
     # 感受相关（v1 从未打标）
     assert fuse._tag_language("你们觉得有趣吗", "", W, "zh") == 8
     # 无命中
@@ -65,9 +66,21 @@ def test_tag_rows_teacher():
     clusters = [0, 1, 0]  # 教师=0
     rows, meta = fuse.tag_rows(segs, clusters, dual=None, lang="zh")
     assert rows[0][3] is True and rows[1][3] is False and rows[2][3] is True
-    assert rows[0][5] == 11  # 问候
+    assert rows[0][5] == 12  # 问候语
     assert meta["lang"] == "zh"
     print("ok tag_rows_teacher")
+
+
+def test_student_greeting():
+    # 课始起立齐说“老师好”是问候语；学生发言提到老师不算
+    segs = [[0, 2, "上课"], [2, 4, "老师好"], [4, 6, "请坐"],
+            [6, 10, "老师我觉得这道题应该这样做"]]
+    clusters = [0, 1, 0, 1]
+    rows, _ = fuse.tag_rows(segs, clusters, dual=None, lang="zh")
+    assert rows[0][5] == 12 and rows[2][5] == 12, rows
+    assert rows[1][3] is False and rows[1][5] == 12, rows
+    assert rows[3][5] == -1, rows
+    print("ok student_greeting")
 
 
 def test_build_acts_coverage():
@@ -183,6 +196,7 @@ if __name__ == "__main__":
     test_tag_question()
     test_en_question_words()
     test_tag_rows_teacher()
+    test_student_greeting()
     test_build_acts_coverage()
     test_student_block_stage_share()
     test_en_hyphen_boundary()
