@@ -221,11 +221,18 @@ def test_cluster_rescue_split_teacher():
 
 def test_payload_compat():
     p = fuse.build_payload("a.mp4", 100, [], [], "vid", "media/a.mp4",
-                           {"lang": "zh", "agree": 0.8})
+                           {"lang": "zh", "agree": 0.8,
+                            "small_models": {"added": 1},
+                            "tag_model": {"filled": 2},
+                            "small_model_candidates": [{"text": "a"}]})
     for k in ("name", "src", "dur", "rows", "acts", "labels", "notes", "title",
               "online_id", "online_version", "lang", "asr_agree"):
         assert k in p, k
     assert len(p["labels"]) == 14
+    # 小模型/标签统计必须透传进报告 meta（曾被 build_payload 丢弃）
+    assert p["meta"]["small_models"] == {"added": 1}
+    assert p["meta"]["tag_model"] == {"filled": 2}
+    assert p["meta"]["small_model_candidates"] == [{"text": "a"}]
     print("ok payload_compat")
 
 

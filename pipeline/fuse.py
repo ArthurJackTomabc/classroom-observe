@@ -504,5 +504,9 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
             'activity_windows': meta.get('activity_windows', []),
             'acoustic_windows': meta.get('acoustic') or [],
             'student_speakers': meta.get('student_speakers', []),
+            'small_models': meta.get('small_models'),
+            'small_model_candidates': meta.get(
+                'small_model_candidates', []),
+            'tag_model': meta.get('tag_model'),
         },
     }
