@@ -264,6 +264,144 @@ def _frame_stats(kpts, zone_y=None, box_h=None, img_h=None):
     return out
 
 
+def _person_descriptor(k, zone_y, box_h=None, img_h=None):
+    """单人关键点 → 追踪用描述子（中心/上沿/身高/站立/是否讲台区）。"""
+    _raised, _write, stand, _vis, hip_y, head_y, _torso, top_y = _person_flags(k)
+    visible = k[k[:, 2] > 0.3]
+    if visible.shape[0] < 3:
+        return None
+    cx = float(np.median(visible[:, 0]))
+    cy = float(np.median(visible[:, 1]))
+    bottom = float(np.max(visible[:, 1]))
+    top = top_y if top_y is not None else float(np.min(visible[:, 1]))
+    in_zone = zone_y is not None and top < zone_y
+    if box_h is not None and img_h and box_h > 0.5 * img_h:
+        in_zone = True
+    return {'cx': cx, 'cy': cy, 'top_y': top,
+            'height': max(bottom - top, 1.0),
+            'standing': int(stand), 'in_zone': bool(in_zone)}
+
+
+def track_persons(per_frame_persons, fps, zone_y, img_h, dur, win=WIN):
+    """跨帧人物追踪 → (每窗口讲台迁移特征, 疑似学生上台事件列表)。
+
+    只认一种强信号：轨迹出生在学生区、持续存在，随后中心明显上移
+    （或身高明显变大，即走向讲台/镜头）并进入讲台区停留。出生在
+    讲台区的轨迹视为教师（巡视后返回讲台也不会误报学生上台）；
+    前排学生站起来 top_y 擦过边界但中心没上移，不计数。
+    1fps 下座位区身份互换不可避免，但不影响“有人从学生区走到
+    讲台区”这一迁移事件本身。信号缺失时全零，活动打分保持中性。
+    """
+    n_win = max(1, int(np.ceil(dur / win)))
+    win_feats = [{'podium_student': 0, 'podium_arrival': 0,
+                  'podium_standing': 0} for _ in range(n_win)]
+    events = []
+    tracks = []
+    next_id = 1
+    frame_dt = 1.0 / max(fps, 1e-6)
+    for fi, persons in enumerate(per_frame_persons):
+        t = fi * frame_dt
+        wi = min(int(t // win), n_win - 1)
+        # 贪心匹配：距离（按画面高归一）+ 身高比变化
+        pairs = []
+        for ti, tr in enumerate(tracks):
+            if t - tr['last_t'] > 3.5:
+                continue
+            for pi, p in enumerate(persons):
+                dist = float(np.hypot(p['cx'] - tr['cx'],
+                                      p['cy'] - tr['cy'])) / max(img_h, 1)
+                if dist > 0.22:
+                    continue
+                size_cost = abs(np.log(max(p['height'], 1.0)
+                                       / max(tr['height'], 1.0)))
+                pairs.append((dist + 0.3 * size_cost, ti, pi))
+        pairs.sort()
+        matched_t, matched_p = set(), set()
+        assignments = []
+        for _cost, ti, pi in pairs:
+            if ti in matched_t or pi in matched_p:
+                continue
+            matched_t.add(ti)
+            matched_p.add(pi)
+            assignments.append((ti, pi))
+        for ti, pi in assignments:
+            tr, p = tracks[ti], persons[pi]
+            tr.update(cx=p['cx'], cy=p['cy'], height=p['height'],
+                      last_t=t, standing=p['standing'])
+            if not p['in_zone']:
+                tr['zone_consec'] = 0
+                tr['student_frames'] += 1
+                if not tr['podium']:
+                    # 起源位置只在上台前累计，避免回座后污染下一次判定
+                    tr['origin_cy_sum'] += p['cy']
+                    tr['origin_h_sum'] += p['height']
+                    tr['origin_n'] += 1
+                elif tr.get('return_since') is None:
+                    tr['return_since'] = t
+                elif t - tr['return_since'] >= frame_dt:
+                    # 回到学生区并停留 → 上台事件结束
+                    if tr.get('event') is not None:
+                        tr['event']['end'] = round(tr['return_since'], 1)
+                    tr['podium'] = False
+                    tr['event'] = None
+                    tr['return_since'] = None
+                    tr['student_frames'] = 1
+                    # 回座后起源位置重新累计（可能换了座位）
+                    tr['origin_cy_sum'] = p['cy']
+                    tr['origin_h_sum'] = p['height']
+                    tr['origin_n'] = 1
+            else:
+                tr['return_since'] = None
+                tr['zone_consec'] += 1
+                if tr['podium']:
+                    if tr.get('event') is not None:
+                        tr['event']['end'] = round(t + frame_dt, 1)
+                elif (not tr['teacher_like'] and tr['student_frames'] >= 3
+                      and tr['origin_n'] >= 3):
+                    origin_cy = tr['origin_cy_sum'] / tr['origin_n']
+                    origin_h = tr['origin_h_sum'] / tr['origin_n']
+                    moved_up = (origin_cy - p['cy'] > 0.08 * img_h
+                                or p['height'] > 1.3 * origin_h)
+                    if tr['zone_consec'] >= 2 and moved_up:
+                        tr['podium'] = True
+                        ev = {'kind': 'podium', 'label': '疑似学生上台',
+                              'start': round(t - frame_dt, 1),
+                              'end': round(t + frame_dt, 1), 'peak': 1}
+                        tr['event'] = ev
+                        events.append(ev)
+                        win_feats[wi]['podium_arrival'] = 1
+            if tr['podium'] and p['in_zone']:
+                win_feats[wi]['podium_student'] = 1
+                if p['standing']:
+                    win_feats[wi]['podium_standing'] = 1
+        for pi, p in enumerate(persons):
+            if pi in matched_p:
+                continue
+            tracks.append({
+                'id': next_id, 'cx': p['cx'], 'cy': p['cy'],
+                'height': p['height'], 'last_t': t,
+                'standing': p['standing'],
+                'teacher_like': bool(p['in_zone']),
+                'student_frames': 0 if p['in_zone'] else 1,
+                'zone_consec': 1 if p['in_zone'] else 0,
+                'origin_cy_sum': 0.0 if p['in_zone'] else p['cy'],
+                'origin_h_sum': 0.0 if p['in_zone'] else p['height'],
+                'origin_n': 0 if p['in_zone'] else 1,
+                'podium': False, 'event': None, 'return_since': None})
+            next_id += 1
+        # 长期丢失的轨迹清理（上台事件以最后出现时刻收尾）
+        alive = []
+        for tr in tracks:
+            if t - tr['last_t'] > 5.0:
+                if tr.get('event') is not None and tr['podium']:
+                    tr['event']['end'] = round(tr['last_t'] + frame_dt, 1)
+                continue
+            alive.append(tr)
+        tracks = alive
+    events = [e for e in events if e['end'] - e['start'] >= 2.0]
+    return win_feats, sorted(events, key=lambda e: e['start'])
+
+
 def _median3(vals):
     """3 点中值平滑（None 透传）。"""
     out = []
@@ -379,6 +517,26 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
     print(f"[vision] 讲台区边界 y={zone_y:.0f}/{img_h} "
           f"({'自动估计' if zone_auto else ('配置' if C.TEACHER_ZONE_Y >= 0 else '兜底比例')})")
 
+    # ---- 人物追踪：学生区 → 讲台区迁移（疑似上台分享的画面证据）----
+    per_frame_persons = []
+    for item in per_frame:
+        if item is None:
+            per_frame_persons.append([])
+            continue
+        kpts, box_h = item
+        persons = []
+        for pi in range(kpts.shape[0]):
+            bh = float(box_h[pi]) if pi < len(box_h) else None
+            desc = _person_descriptor(kpts[pi], zone_y, box_h=bh, img_h=img_h)
+            if desc is not None:
+                persons.append(desc)
+        per_frame_persons.append(persons)
+    podium_feats, podium_events = track_persons(
+        per_frame_persons, fps_actual, zone_y, img_h, dur)
+    if podium_events:
+        print(f"[vision] 疑似学生上台事件 {len(podium_events)} 段: "
+              f"{[(e['start'], e['end']) for e in podium_events]}")
+
     # ---- 第 2 遍：分区统计 → 窗口聚合 ----
     agg = [{"n": [], "n_student": [], "n_tz": [], "hand": [], "write": [],
             "hip": [], "standing": [], "legs_visible": []} for _ in range(n_win)]
@@ -463,12 +621,19 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
             "hip_shift": round(100 * (hip_med - hip_base) / hip_base, 1)
                          if (hip_med is not None and hip_base) else None,
             "cut": round(cuts[wi], 3),
+            "podium_student": podium_feats[wi]["podium_student"],
+            "podium_arrival": podium_feats[wi]["podium_arrival"],
+            "podium_standing": podium_feats[wi]["podium_standing"],
         })
+    all_events = behavior_events(windows, dur,
+                                 min_windows=min(3, max(1, n_win)))
+    all_events = sorted(all_events + podium_events,
+                        key=lambda e: (e['start'], e['kind']))
     data = {"dur": dur, "win": WIN, "windows": windows, "ep": ep,
             "model": C.YOLO_MODEL, "imgsz": size, "conf": conf,
             "teacher_zone_y": round(zone_y / img_h, 3), "zone_auto": zone_auto,
-            "behavior_events": behavior_events(windows, dur,
-                                               min_windows=min(3, max(1, n_win)))}
+            "podium_events": podium_events,
+            "behavior_events": all_events}
     from pipeline.io_utils import atomic_write_json
     atomic_write_json(out_json, data)
     print(f"[vision] {len(frames)} 帧 → {n_win} 窗口, 后端 {ep}, "

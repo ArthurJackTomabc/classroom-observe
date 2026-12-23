@@ -239,7 +239,7 @@ def run(video_path, attach_media=True, progress=None):
 
     # 5. 画面识别（抽帧 → 每 2s 窗口）
     # 画面逻辑版本独立进键：改姿态判定只失效画面缓存，不连带 ASR/抽帧逻辑之外
-    vis_key = hashlib.sha256((cache_key + 'vision-v5-topynowrist').encode()).hexdigest()
+    vis_key = hashlib.sha256((cache_key + 'vision-v6-tracking').encode()).hexdigest()
     vis = None
     if _cache_ok(vis_json, vis_key):
         try:
@@ -267,6 +267,7 @@ def run(video_path, attach_media=True, progress=None):
     meta['vision'] = {"model": vis.get("model"), "imgsz": vis.get("imgsz"),
                       "ep": vis.get("ep"), "windows": len(windows),
                       "behavior_events": vis.get("behavior_events", []),
+                      "podium_events": vis.get("podium_events", []),
                       "teacher_zone_y": vis.get("teacher_zone_y"),
                       "zone_auto": vis.get("zone_auto"),
                       "leg_visible_windows": sum(bool(w.get("legs_visible")) for w in windows),

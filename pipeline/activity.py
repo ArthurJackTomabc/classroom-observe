@@ -616,6 +616,11 @@ def _window_features(rows, windows, a, b, unknown=frozenset(),
         'handup_ratio': med('handup_ratio'),
         'standing': med('standing'),
         'n_teacher_zone': med('n_teacher_zone'),
+        # 人物追踪：学生轨迹迁移进讲台区（旧画面缓存无此字段 → 0 中性）
+        'podium_student': max((w.get('podium_student', 0) for w in ws),
+                              default=0),
+        'podium_arrival': max((w.get('podium_arrival', 0) for w in ws),
+                              default=0),
         'cut': min((w.get('cut', 1.0) for w in ws), default=1.0),
     }
 
@@ -718,6 +723,16 @@ def _emission(f, priors):
         scores[DISCUSS] += 0.45
     elif n_speakers == 1 and f['student_ratio'] > 0.3:
         scores[STAGE] += 0.5
+    # 人物追踪：学生轨迹进入讲台区是上台分享的直接画面证据；
+    # 教师+学生在讲台问答仍可能是授课，所以对授课只小幅扣分
+    if f.get('podium_student'):
+        scores[STAGE] += 1.6
+        scores[DISCUSS] -= 0.7
+        scores[SELF] -= 0.7
+        scores[TEST] -= 0.7
+        scores[LECTURE] -= 0.5
+    if f.get('podium_arrival'):
+        scores[STAGE] += 0.8
     for s in STATES:
         scores[s] += priors.get(s, 0.0)
     return scores
@@ -765,6 +780,8 @@ def _reason(act, a, b, feats_list, events):
             parts.append('讲台区多人')
         if max((f.get('stu_speakers', 0) for f in feats_list), default=0) == 1:
             parts.append('单一学生持续发言')
+        if any(f.get('podium_student') for f in feats_list):
+            parts.append('学生轨迹进入讲台区')
     elif act == DISCUSS:
         parts.append(f"学生碎语 {sum(f['stu_segs'] for f in feats_list)} 段")
         n_spk = max((f.get('stu_speakers', 0) for f in feats_list), default=0)

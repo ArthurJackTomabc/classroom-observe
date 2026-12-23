@@ -462,6 +462,25 @@ def test_llm_evidence_and_merge():
     print("ok llm_evidence_merge")
 
 
+def test_podium_tracking_stage():
+    # 学生持续发言但无指令、画面无讲台区人数：单靠语音证据 ambiguous；
+    # 人物追踪确认学生轨迹进入讲台区后应判上台分享。
+    rows = [[0, 10, "我们来看这道题", True, -1, -1]]
+    t = 12
+    for i in range(12):
+        rows.append([t, t + 9, "我觉得这道题应该这样解", False, -1, -1])
+        t += 10
+    rows.append([140, 160, "好我们总结一下", True, -1, -1])
+    wins = windows(160)
+    for w in wins:
+        if 10 <= w["t0"] < 135:
+            w["podium_student"] = 1
+    acts = A.build_acts(rows, wins, 160, {"lang": "zh", "dual": {}})
+    assert acts_at(acts, 70) == A.STAGE, acts
+    assert any("学生轨迹进入讲台区" in a[3] for a in acts), acts
+    print("ok podium_tracking")
+
+
 if __name__ == "__main__":
     test_self_vs_test()
     test_discussion_with_teacher_interjection()
@@ -484,4 +503,5 @@ if __name__ == "__main__":
     test_acoustic_murmur_discussion()
     test_distinct_student_speakers()
     test_llm_evidence_and_merge()
+    test_podium_tracking_stage()
     print("ALL PASS")
