@@ -4667,7 +4667,7 @@ canvas{max-width:100%;max-height:100%}.summary>*{min-width:0}.plot,.radar,.line{
 <section><h2>统计口径</h2><div id=method></div>
 <p class=hint>活动按整段录像时长分配，重叠时只计主要任务。教师授课含课堂组织、讲解和全班问答。上台分享含学生板演，座位回答计入全班问答。其他待核保留在分母中。</p>
 <p class=hint>提问以含教学问题的主讲语音段为分母。同段多问按主要意图计一次，探究式包括解释、归纳、论证和方法设计，非探究式包括回忆、判断与计算。单纯组织提问及口头禅尽量剔除。</p>
-<p class=hint>六类教学用语以命中其中一类的主讲片段为分母，每段取一个主要功能。引导含提示和启发，感受指询问体验，鼓励指支持尝试，评价指反馈表现，一般提问含常规确认，问候含问好和道别。纯讲解可不归类。两组语音标签可交叉。零次仅表示未检出。</p>
+<p class=hint>六类教学用语以命中标签的主讲片段为分母，一段可同时命中多类（如评价+鼓励），在每个命中类别各计一次。引导含提示和启发，感受指询问体验，鼓励指支持尝试，评价指反馈表现，一般提问含常规确认，问候含问好和道别。纯讲解可不归类。两组语音标签可交叉。零次仅表示未检出。</p>
 <p class=hint>趋势图中的学生任务合并上台分享、自主学习、小组讨论和随堂测试，可与主讲发声重叠。雷达图按各项占全片的百分比绘制。平均语速按主讲转写中的汉字、字母、数字总数除以语音段总秒数估算。最长发言合并间隔不超过 1.5 秒的连续主讲片段。单路切换录像无法稳定观察全班，未计算抬头率、专注度或综合评分。</p></section>
 </main>
 <script id=payload type=application/json>{"name":"示例课.mp4","src":"media/示例课.mp4","dur":600,"rows":[[0,5,"同学们好，今天我们学习新的内容。",true,-1,12],[5,12,"先独立思考三分钟，然后小组讨论。",true,-1,7],[200,210,"我们小组的结论是这样的。",false,-1,-1],[400,408,"谁愿意上台分享一下？",true,6,11]],"acts":[[0,12,0,"教师语音占比高"],[12,192,2,"指令「独立思考」"],[192,372,3,"指令「小组讨论」"],[372,600,0,"教师语音占比高"]],"labels":["教师授课","上台分享","自主学习","小组讨论","随堂测试","非探究式","探究式","引导相关","感受相关","鼓励语","评价相关","一般提问","问候语","其他待核"],"notes":[],"title":"示例课（合成数据）","online_id":"00000000000000000000000000000000","online_version":0,"meta":{}}</script>
@@ -4753,7 +4753,7 @@ function tick(){let t=V.currentTime||0;$('clock').textContent=tm(t)+' / '+tm(T);
 V.ontimeupdate=tick
 let groups=[],den=[]
 function render(){
-groups=L.map((name,k)=>act.includes(k)?A.filter(x=>x[2]==k):R.filter(x=>x[3]&&x[k<7?4:5]==k))
+groups=L.map((name,k)=>act.includes(k)?A.filter(x=>x[2]==k):R.filter(x=>x[3]&&(k<7?x[4]==k:(x[5]==k||(x[6]||[]).includes(k)))))
 let n=q.reduce((s,i)=>s+groups[i].length,0),m=lang.reduce((s,i)=>s+groups[i].length,0),a=R.filter(r=>r[3]),secs=a.reduce((s,r)=>s+r[1]-r[0],0),chars=a.reduce((s,r)=>s+r[2].replace(/[^\u4e00-\u9fffA-Za-z0-9]/g,'').length,0)
 let longest=[0,0],run=null
 for(let r of R){if(!r[3]){run=null;continue}run=run&&r[0]-run[1]<=1.5?[run[0],r[1]]:r.slice(0,2);if(run[1]-run[0]>longest[1]-longest[0])longest=run}
@@ -4770,7 +4770,7 @@ function detail(){
 let k=$('filter').value,activity=k==='a'||act.includes(+k),str=$('query').value.trim(),count=0
 let head=activity?['开始','结束（秒）','活动','判断依据','操作']:['开始','主讲','转写','提问','用语']
 let body=(activity?A:R).map((r,i)=>{
-if(!((k=='a'||k=='r'||(k=='q'&&r[3]&&r[4]>=0)||(k=='l'&&r[3]&&r[5]>=0)||groups[k]?.includes(r))&&r[activity?3:2].includes(str)))return ''
+if(!((k=='a'||k=='r'||(k=='q'&&r[3]&&r[4]>=0)||(k=='l'&&r[3]&&(r[5]>=0||(r[6]||[]).length))||groups[k]?.includes(r))&&r[activity?3:2].includes(str)))return ''
 count++
 let sel=(j,keys)=>'<select onchange="change('+activity+','+i+','+j+',+this.value)">'+options(keys,r[j])+'</select>'
 let txt=j=>'<input class=txt value="'+h(r[j])+'" onchange="change('+activity+','+i+','+j+',this.value)">'

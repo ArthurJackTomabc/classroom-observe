@@ -282,15 +282,20 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
     if lang not in WORDS:
         lang = 'zh'
     W = WORDS[lang]
-    # bge 标签分类器批量预判教师段（规则弃权时补标，见 small_models）
+    # bge 多标签分类器批量预判教师段（带上下句上下文，见 small_models）
     model_tags = {}
     if lang == 'zh':
         try:
             from pipeline import small_models as _SM
             if _SM.enabled():
                 t_idx = [i for i, cl in enumerate(clusters) if cl == 0]
-                preds = _SM.classify_language_texts(
-                    [segments[i][2] for i in t_idx])
+                contexts = [(
+                    segments[i - 1][2][-40:] if i > 0 else '',
+                    segments[i][2],
+                    segments[i + 1][2][:40]
+                    if i + 1 < len(segments) else '')
+                    for i in t_idx]
+                preds = _SM.classify_language_multilabel(contexts)
                 if preds:
                     model_tags = dict(zip(t_idx, preds))
         except Exception as e:
@@ -303,18 +308,28 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
         if isinstance(t2, dict):
             t2 = t2.get('text', '')
         q = _tag_question(text, t2 or '', W, lang) if is_teacher else -1
+        tags = []
         if is_teacher:
             lg = _tag_language(text, t2 or '', W, lang)
-            if lg == -1 and i in model_tags:
-                m_label, m_prob = model_tags[i]
-                if m_label != -1 and m_prob >= 0.55:
-                    lg = m_label
-                    tag_filled += 1
+            model_hits = [(lab, p) for lab, p in model_tags.get(i, [])
+                          if p >= 0.55]
+            model_hits.sort(key=lambda x: -x[1])
+            if lg == -1 and model_hits:
+                lg = model_hits[0][0]
+                tag_filled += 1
             if lg == -1 and q >= 0:
                 lg = 11  # 一般提问（六类用语之一，无其他功能标签时）
+            # 多标签：第 7 列为全部命中标签（主标签 lg 仍兼容旧报告）
+            tags = sorted({lg} | {lab for lab, _ in model_hits}
+                          if lg != -1 else
+                          {lab for lab, _ in model_hits})
+            if q >= 0 and 11 not in tags and lg == 11:
+                tags = [11]
         else:
             lg = 12 if _student_greeting(text, lang) else -1
-        rows.append([round(a, 2), round(b, 2), text, is_teacher, q, lg])
+            tags = [12] if lg == 12 else []
+        rows.append([round(a, 2), round(b, 2), text, is_teacher, q, lg,
+                     tags])
     trust = bool(speaker_info and speaker_info.get('backend') == 'campp'
                  and (speaker_info.get('teacher_ratio') or 0) >= 0.55)
     _rescue_cluster(rows, clusters, lang, dual, trust_voiceprint=trust)
@@ -378,6 +393,8 @@ def _rescue_cluster(rows, clusters, lang, dual, trust_voiceprint=False):
                 t1, t2 = _dual_texts(rows, dual, i)
                 rows[i][4] = _tag_question(t1, t2, W, lang)
                 rows[i][5] = _tag_language(t1, t2, W, lang)
+                if len(rows[i]) > 6:
+                    rows[i][6] = [rows[i][5]] if rows[i][5] >= 0 else []
 
 
 def _rescue_teacher(rows, lang, dual, trust_voiceprint=False):
@@ -420,6 +437,8 @@ def _rescue_teacher(rows, lang, dual, trust_voiceprint=False):
             t1, t2 = _dual_texts(rows, dual, i)
             rows[i][4] = _tag_question(t1, t2, W, lang)
             rows[i][5] = _tag_language(t1, t2, W, lang)
+            if len(rows[i]) > 6:
+                rows[i][6] = [rows[i][5]] if rows[i][5] >= 0 else []
     # 一致率（教师段两引擎文本相似度均值，无 dual 返回 None）
     if not dual:
         return None

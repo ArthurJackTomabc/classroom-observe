@@ -105,18 +105,21 @@ def test_student_greeting():
 
 
 def test_tag_model_fills_rule_abstain():
-    # 规则弃权的变体说法由 bge 分类器补标；低概率/无功能不补
+    # 规则弃权的变体说法由 bge 多标签分类器补标；低概率不补；
+    # 一段可多标（第 7 列），主标签保持兼容
     from pipeline import small_models as SM
-    orig = SM.classify_language_texts
-    SM.classify_language_texts = lambda texts: [(9, 0.8), (-1, 0.9), (10, 0.4)]
+    orig = SM.classify_language_multilabel
+    SM.classify_language_multilabel = lambda ctx: [
+        [(9, 0.9), (10, 0.8)], [(7, 0.1)], [(10, 0.4)]]
     try:
-        segs = [[0, 3, "这个想法太妙了"], [3, 6, "把课本翻到第五页"],
+        segs = [[0, 3, "答对了说得真好"], [3, 6, "把课本翻到第五页"],
                 [6, 9, "嗯这个嘛"]]
         rows, meta = fuse.tag_rows(segs, [0, 0, 0], lang="zh")
-        assert rows[0][5] == 9 and rows[1][5] == -1 and rows[2][5] == -1, rows
-        assert meta["tag_model"]["filled"] == 1, meta
+        assert rows[0][6] == [9, 10], rows
+        assert rows[1][5] == -1 and rows[1][6] == [], rows
+        assert rows[2][5] == -1 and rows[2][6] == [], rows
     finally:
-        SM.classify_language_texts = orig
+        SM.classify_language_multilabel = orig
     print("ok tag_model_fill")
 
 

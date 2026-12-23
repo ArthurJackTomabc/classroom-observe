@@ -559,3 +559,92 @@ def classify_language_texts(texts, embed_fn=None):
         idx = int(proba.argmax())
         out.append((int(clf.classes_[idx]), round(float(proba[idx]), 3)))
     return out
+
+
+# 多标签+上下文：每类一个二分类头（One-vs-Rest），输入为
+# 上一句+本句+下一句拼接嵌入，训练时用通用课堂句做上下文增广，
+# 一句话可同时命中多类（如评价+鼓励、问候+引导、感受+问候）。
+TAG_MULTI = [
+    ('答对了，说得真好', [10, 9]), ('回答正确，非常棒', [10, 9]),
+    ('不错，那你再想想还有别的办法吗', [9, 10]),
+    ('同学们好，今天我们先观察一下这个图形', [12, 7]),
+    ('大家好，请看黑板上的题目', [12, 7]),
+    ('这节课学得开心吗，下课了同学们再见', [8, 12]),
+    ('感觉难不难，我们再试一试', [8, 7]),
+    ('说得很好，大家给他掌声', [9, 10]),
+    ('请坐，我们来看这道题想一想', [12, 7]),
+    ('太棒了，完全正确', [9, 10]),
+]
+_TAG_MULTI_CLFS = None
+_CTX_POOL = ['我们来看这道题', '把已知条件列出来', '大家注意符号',
+             '这个公式代进去', '翻开课本', '',
+             # 强功能句也作上下文出现，教模型只给本句打标、
+             # 不被上下句的问候/鼓励污染（实测无此增广会串标）
+             '同学们好', '真棒', '答对了', '请看黑板', '难不难',
+             '下课了同学们再见']
+
+
+def _combine(cur, prev, nxt):
+    # 本句权重 0.7、上下句各 0.15：上下文只作辅助，
+    # 拼接文本会让上下句的强功能词串标到本句（实测）
+    return [0.7 * c + 0.15 * p + 0.15 * n
+            for c, p, n in zip(cur, prev, nxt)]
+
+
+def _tag_multi_classifiers(embed_fn):
+    global _TAG_MULTI_CLFS, _TAG_CLF_FAILED
+    if _TAG_MULTI_CLFS is not None:
+        return _TAG_MULTI_CLFS
+    if _TAG_CLF_FAILED:
+        return None
+    import random
+    rng = random.Random(0)
+    examples = []  # (cur_text, set(labels))
+    for label, phrases in TAG_TRAIN.items():
+        for ph in phrases:
+            examples.append((ph, {label} if label != -1 else set()))
+    for text, labs in TAG_MULTI:
+        examples.extend([(text, set(labs))] * 3)
+    pool_vecs = embed_fn(_CTX_POOL)
+    cur_vecs = embed_fn([t for t, _ in examples])
+    if not pool_vecs or not cur_vecs \
+            or len(cur_vecs) != len(examples):
+        _TAG_CLF_FAILED = True
+        return None
+    vecs, label_sets = [], []
+    for (text, labs), cv in zip(examples, cur_vecs):
+        for _ in range(3):
+            vecs.append(_combine(cv, rng.choice(pool_vecs),
+                                 rng.choice(pool_vecs)))
+            label_sets.append(labs)
+    from sklearn.linear_model import LogisticRegression
+    clfs = {}
+    for label in (7, 8, 9, 10, 12):
+        y = [1 if label in labs else 0 for labs in label_sets]
+        clfs[label] = LogisticRegression(
+            max_iter=1000, C=4.0, class_weight='balanced').fit(vecs, y)
+    _TAG_MULTI_CLFS = clfs
+    return clfs
+
+
+def classify_language_multilabel(contexts, embed_fn=None):
+    """[(prev,cur,next)] → [[(标签idx,概率),...],...]（未过滤阈值）；
+    模型不可用返回 None。"""
+    if not contexts:
+        return []
+    embed_fn = embed_fn or embed_texts
+    clfs = _tag_multi_classifiers(embed_fn)
+    if clfs is None:
+        return None
+    flat = [t for ctx in contexts for t in (ctx[1], ctx[0], ctx[2])]
+    flat_vecs = embed_fn(flat)
+    if not flat_vecs or len(flat_vecs) != len(flat):
+        return None
+    vecs = [_combine(flat_vecs[i], flat_vecs[i + 1], flat_vecs[i + 2])
+            for i in range(0, len(flat), 3)]
+    out = []
+    for vec in vecs:
+        out.append([(label, round(float(
+            clf.predict_proba([vec])[0][1]), 3))
+            for label, clf in sorted(clfs.items())])
+    return out
