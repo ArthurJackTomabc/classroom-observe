@@ -34,6 +34,17 @@ def test_tag_language_scoring():
     assert fuse._tag_language("你们觉得有趣吗", "", W, "zh") == 8
     # 无命中
     assert fuse._tag_language("幂函数的定义域是全体实数", "", W, "zh") == -1
+    # 误判回归：泛词/语境不触发标签，证据不足弃权
+    assert fuse._tag_language("我们然后把公式代进去，大家注意符号", "", W, "zh") == -1
+    assert fuse._tag_language("下课后把作业交到课代表那里", "", W, "zh") == -1
+    assert fuse._tag_language("这个方法很好理解，大家记一下", "", W, "zh") == -1
+    assert fuse._tag_language("我们总结一下今天的答案", "", W, "zh") == -1
+    assert fuse._tag_language("我觉得这个图形很有趣", "", W, "zh") == -1
+    # 第二引擎独有命中不能单独触发（幻觉词防护）
+    assert fuse._tag_language("我们继续看这道题", "同学们好", W, "zh") == -1
+    # 强模式正常命中
+    assert fuse._tag_language("请大家注意看这个图形的变化", "", W, "zh") == 7
+    assert fuse._tag_language("答对了，完全正确", "", W, "zh") == 10
     print("ok tag_language_scoring")
 
 
@@ -44,6 +55,12 @@ def test_tag_question():
     assert fuse._tag_question("我们今天学习幂函数。", "", W, "zh") == -1
     # 无问号但含疑问词（whisper 丢标点）
     assert fuse._tag_question("谁能起来回答一下", "", W, "zh") == 5
+    # 陈述句里的疑问字不是提问
+    assert fuse._tag_question("谁也不知道这个结果，没什么好说的", "", W, "zh") == -1
+    assert fuse._tag_question("这几个函数的图象都经过原点", "", W, "zh") == -1
+    # 探究式需强标记：如果/方法不算
+    assert fuse._tag_question("如果把x换成2，结果是多少呢", "", W, "zh") == 5
+    assert fuse._tag_question("为什么这个函数是增函数呢", "", W, "zh") == 6
     print("ok tag_question")
 
 
@@ -80,6 +97,10 @@ def test_student_greeting():
     assert rows[0][5] == 12 and rows[2][5] == 12, rows
     assert rows[1][3] is False and rows[1][5] == 12, rows
     assert rows[3][5] == -1, rows
+    # 齐声重复/标点变体也算
+    assert fuse._student_greeting("老师好老师好", "zh")
+    assert fuse._student_greeting("老师，好！", "zh")
+    assert not fuse._student_greeting("老师好这道题我会", "zh")
     print("ok student_greeting")
 
 

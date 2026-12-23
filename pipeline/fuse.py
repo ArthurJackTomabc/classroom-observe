@@ -119,56 +119,151 @@ def _count_hits(text_low, words, lang):
     return sum(1 for w in words if w in text_low)
 
 
-def _tag_language(t1, t2, W, lang):
-    """教师段 → 用语标签 idx（7/8/9/10/11），未命中 -1。双引擎文本并集，按命中数计分。
+# ---------------- 教学用语/提问标签（强弱模式+防护+弃权） ----------------
+# 旧版子串词表命中即打标：引导词含“我们/大家/然后”导致普通讲解
+# 几乎全被标引导；“下课后交作业”标问候、“方法很好理解”标鼓励、
+# “谁也不知道”标提问。现改为带权模式：强模式 2 分、弱模式 1 分，
+# 总分>=2 且不与他类平局才打标，否则弃权（-1 不归类）；双引擎
+# 第二文本独有命中只计半分，幻觉词不能单独触发标签。
+_LANG_PATTERNS_ZH = {
+    12: [  # 问候语
+        (r'同学们好|大家好|早上好|下午好|同学们再见|老师好', 2),
+        (r'^(上课|起立|请坐|下课)[，。！!]*$', 2),
+        (r'(现在|开始|准备)上课|上课了|下课了|今天(的课)?就(上)?到这里', 2),
+        (r'^(好[，。]?)?(上课|起立|请坐|下课)[，。]', 2),
+    ],
+    9: [  # 鼓励语
+        (r'真棒|太棒|非常棒|很棒|好极了|太厉害|表扬|掌声|鼓掌', 2),
+        (r'(回答|说|讲|做)得(很|非常|真)?好', 2),
+        (r'很好(?![理解用玩看听吃记])|不错|厉害|加油|很聪明|出色', 1),
+    ],
+    10: [  # 评价相关（对学生回答的反馈，非泛泛提到答案/总结）
+        (r'答对了|答错了|回答正确|完全正确|基本正确|判断正确', 2),
+        (r'(说|讲|回答)得对|不对哦|还差一点|再想想', 2),
+        (r'^(对了|不对|正确)[，。！!]', 1),
+        (r'(?<!不)正确(?!率|的答案是)', 1),
+    ],
+    7: [  # 引导相关（明确的引导动作，非“我们/大家/然后”等泛词）
+        (r'请看|注意看|想一想|想想看|试一试|试试看|观察一下|看一看|听一听|跟我读|猜一猜', 2),
+        (r'提示一下|注意(?!事项)|观察(?=一下|这个|图形|数据)', 1),
+    ],
+    8: [  # 感受相关（询问学生感受，非教师自述“我觉得有趣”）
+        (r'感觉怎么样|什么感觉|有什么感受|难不难|容易吗|有趣吗|有意思吗|喜欢吗|开心吗', 2),
+        (r'(觉得|感觉)[^。？?]{0,8}吗', 2),
+    ],
+}
+_LANG_GUARDS_ZH = {
+    12: r'下课后|上课时|上课的时候|上课前|下课前',
+}
+_LANG_PATTERNS_EN = {
+    12: [(r'\b(good morning|good afternoon|hello everyone|hello class|'
+          r'class begins|goodbye|see you next)\b', 2),
+         (r'^\s*sit down[.!]*\s*$', 2)],
+    9: [(r'\b(well done|good job|excellent|wonderful|bravo|'
+          r'very good|great job|nice work|amazing|clap)\b', 2),
+        (r'\bperfect\b', 1)],
+    10: [(r'\b(correct|not quite|true or false)\b', 2),
+         (r'\bwrong\b', 1)],
+    7: [(r'\b(look at|think about|pay attention|follow me|'
+          r'guess what)\b', 2),
+        (r"\blet's (look|think|see|try)\b", 1)],
+    8: [(r'\bhow do you feel\b|\bdo you (like|enjoy)\b|'
+          r'\bis it (easy|hard|interesting)\b', 2)],
+}
 
-    v1 固定优先级（问候>鼓励>评价>引导）导致长段只要含问候词就判问候；
-    v2 按命中数取最大，平局时鼓励/评价优先、引导最后（引导词最泛）。
+
+def _pattern_score(text, patterns):
+    return sum(w for pat, w in patterns if re.search(pat, text))
+
+
+def _tag_language(t1, t2, W, lang):
+    """教师段 → 用语标签 idx（7/8/9/10/12），证据不足弃权 -1。
+
+    标签索引与 LABELS 对齐：问候语=12（11 是一般提问，由提问段
+    无其他功能标签时补，见 tag_rows）。
     """
-    both = (t1 + ' ' + t2).lower()
-    if not both.strip():
+    patterns = _LANG_PATTERNS_EN if lang == 'en' else _LANG_PATTERNS_ZH
+    main = (t1 or '').lower()
+    dual = (t2 or '').lower()
+    if not main.strip() and not dual.strip():
         return -1
     scored = []
-    # 标签索引与 LABELS 对齐：问候语=12（11 是一般提问，曾误写 11
-    # 导致问候被统计成一般提问、问候语永远为零）
-    for idx, key in ((12, 'GREET'), (9, 'PRAISE'), (10, 'EVAL'), (7, 'GUIDE'), (8, 'FEEL')):
-        scored.append((idx, _count_hits(both, W[key], lang)))
-    best_idx, best_n = max(scored, key=lambda p: (p[1], _tie_break(p[0])))
-    return best_idx if best_n > 0 else -1
-
-
-def _tie_break(idx):
-    # 平局优先级：鼓励(9) > 评价(10) > 问候(12) > 感受(8) > 引导(7)
-    return {9: 5, 10: 4, 12: 3, 8: 2, 7: 1}.get(idx, 0)
+    for idx, pats in patterns.items():
+        if lang != 'en' and idx in _LANG_GUARDS_ZH \
+                and re.search(_LANG_GUARDS_ZH[idx], main):
+            continue
+        score = _pattern_score(main, pats)
+        if dual and dual != main:
+            # 第二引擎独有命中半分：需与主文本证据叠加才够阈值
+            dual_only = [(p, w) for p, w in pats
+                         if not re.search(p, main)]
+            score += 0.5 * _pattern_score(dual, dual_only)
+        scored.append((idx, score))
+    scored.sort(key=lambda p: -p[1])
+    if not scored or scored[0][1] < 2:
+        return -1
+    if len(scored) > 1 and scored[1][1] == scored[0][1]:
+        return -1  # 两类证据等强，弃权不猜
+    return scored[0][0]
 
 
 _STUDENT_GREET_ZH = re.compile(
-    r'^(老师好|老师早上好|老师下午好|老师再见|老师您好)[，。！!]*$')
+    r'^(老师(您)?(早上|下午)?好|老师再见)+$')
 _STUDENT_GREET_EN = re.compile(
-    r'^(good (morning|afternoon)|hello|goodbye)[, ]+teacher[.!]*$', re.I)
+    r'^((good (morning|afternoon)|hello|goodbye)[, ]+teacher[.! ]*)+$',
+    re.I)
 
 
 def _student_greeting(text, lang):
-    """学生齐声问候（起立“老师好”）：短句整段匹配才算，避免学生
-    发言中提到老师被误标。用语占比仍按教师段统计，此标签只在
-    转写列表与筛选里呈现这段问候。"""
+    """学生齐声问候（起立“老师好”，含齐声重复/标点变体）：整段
+    只有问候语才算，避免学生发言中提到老师被误标。用语占比仍按
+    教师段统计，此标签只在转写列表与筛选里呈现这段问候。"""
     t = re.sub(r'\s+', ' ', str(text)).strip()
     if lang == 'en':
         return bool(_STUDENT_GREET_EN.match(t))
-    return bool(_STUDENT_GREET_ZH.match(re.sub(r'\s+', '', t)))
+    return bool(_STUDENT_GREET_ZH.match(
+        re.sub(r'[\s，。！!、,.]', '', t)))
+
+
+# 提问判定：疑问结构而非单个疑问字子串（“谁也不知道”“没什么”
+# “几个”都是陈述）。探究式需强探究标记，“如果/方法/总结”不算。
+_Q_ZH = re.compile(
+    r'[？?]|(吗|呢)[。！!]*$|为什么|怎么(做|办|想|看|理解|推导|证明|回事)'
+    r'|如何|怎样|什么(?!都|也)|谁(来|能|愿意|先)|哪(一|个|些|里|种)'
+    r'|多少|是不是|对不对|有没有|会不会|能不能|可不可以|行不行'
+    r'|懂了吗|明白了吗|清楚了吗|听懂了吗|是吗|对吗')
+_Q_GUARD_ZH = re.compile(r'谁也|谁都|什么都|没什么|什么也|哪怕')
+_EXPL_ZH = re.compile(
+    r'为什么|如何|怎样|怎么(做|办|想|看|理解|推导|证明)|区别|理由|依据'
+    r'|规律|你怎么看|说说你的(想法|思路|理由)|谈谈你的|猜想|凭什么'
+    r'|有什么(不同|发现|规律|办法|共同|相同|区别|特征|特点)'
+    r'|共同(特征|点)|归纳一下|验证一下')
+_Q_EN = re.compile(
+    r'\?|^\s*(what|why|how|when|where|which|who|whose|can|could|'
+    r'do|does|did|is|are|was|were|would|shall)\b', re.I)
+_EXPL_EN = re.compile(
+    r'\b(why|how come|explain|compare|reason|conclude|summarize|'
+    r'any ideas|figure out|what happens if|what if|justify|prove|'
+    r'derive|in your own words|what do you think)\b', re.I)
+
+
+def _is_question(text, lang):
+    if lang == 'en':
+        return bool(_Q_EN.search(text))
+    if _Q_GUARD_ZH.search(text) and '？' not in text and '?' not in text:
+        # 陈述句里的疑问字不算提问；带问号的仍按提问处理
+        text = _Q_GUARD_ZH.sub('', text)
+    return bool(_Q_ZH.search(text))
 
 
 def _tag_question(t1, t2, W, lang):
-    """教师疑问段 → 5 非探究式 / 6 探究式，未命中 -1。双引擎文本并集。"""
-    for t in (t1, t2):
-        low = t.lower()
-        if not low.strip():
-            continue
-        if '？' in low or '?' in low or _hit(low, W['GEN_Q'], lang):
-            if _hit(low, W['EXPL'], lang):
-                return 6
-            return 5
-    return -1
+    """教师疑问段 → 5 非探究式 / 6 探究式，未命中 -1。
+    主文本判定；主文本无疑问结构时第二引擎也不能单独触发。"""
+    main = (t1 or '').lower()
+    if not main.strip() or not _is_question(main, lang):
+        return -1
+    expl = _EXPL_EN if lang == 'en' else _EXPL_ZH
+    return 6 if expl.search(main) else 5
 
 
 def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
