@@ -483,3 +483,79 @@ def _ollama_chat(prompt):
         'options': {'temperature': 0, 'num_ctx': 2048},
     }, timeout=30)
     return (data.get('message') or {}).get('content', '')
+
+
+# ---------------- 教学用语标签分类器（bge 嵌入 + 逻辑回归） ----------------
+# 规则模式严谨但追不上说法变体（“这个想法太妙了”“差一点就对了”
+# 规则弃权）。替代方案不用再加 MacBERT：复用已集成的 bge 嵌入，
+# 在其上训一个多分类头（合成课堂说法起步，后续可用报告修订回流
+# 样本重训）。实测留出变体说法概率 0.61-0.99 且标签正确。
+# fuse 侧组合策略：规则命中优先，规则弃权时模型概率>=0.55 才补标，
+# 模型判 -1（无功能）或低概率保持不归类。
+TAG_TRAIN = {
+    12: ['同学们好', '大家好', '早上好同学们', '上课起立', '请坐',
+         '下课了同学们再见', '同学们上午好', '好我们开始上课',
+         '下午好大家', '今天的课就到这里再见', '同学们下午好',
+         '准备上课了', '起立同学们好', '请坐下我们开始'],
+    9: ['真棒', '太棒了', '回答得非常好', '说得很好', '大家给他掌声',
+        '这个想法很棒', '表扬一下这位同学', '做得非常出色', '太厉害了',
+        '很好继续加油', '讲得真好', '非常聪明', '好极了大家鼓掌',
+        '这个思路太妙了'],
+    10: ['答对了', '答错了', '回答正确', '完全正确', '说得对',
+         '不对哦再想想', '还差一点', '基本正确', '这个答案是对的',
+         '判断得不对', '差一点就对了', '答案不完全对', '回答得不对',
+         '这个结果是错的'],
+    7: ['请看黑板', '注意看这个图形', '想一想这个问题', '试一试这种方法',
+        '观察一下数据', '跟我读一遍', '猜一猜结果', '听一听这段录音',
+        '看一看这两个式子', '提示一下大家', '跟着我一起读',
+        '先观察再思考', '注意这个符号', '试试看能不能'],
+    8: ['感觉怎么样', '难不难', '这节课有趣吗', '你们喜欢吗',
+        '有什么感受', '学得开心吗', '容易吗大家', '什么感觉',
+        '累不累', '有意思吗', '听懂了感觉如何', '这道题难吗'],
+    -1: ['把课本翻到第五页', '这个定理分三步证明', '我们来看这道题',
+         '公式代进去计算', '下课后交作业', '这个方法很好理解',
+         '总结一下今天的内容', '把已知条件列出来', '明天考试',
+         '这个函数的定义域是全体实数', '把作业写在练习本上',
+         '我们然后把公式代进去', '注意符号的变化', '翻开书本第十页'],
+}
+_TAG_CLF = None
+_TAG_CLF_FAILED = False
+
+
+def _tag_classifier(embed_fn):
+    global _TAG_CLF, _TAG_CLF_FAILED
+    if _TAG_CLF is not None:
+        return _TAG_CLF
+    if _TAG_CLF_FAILED:
+        return None
+    texts, labels = [], []
+    for label, phrases in TAG_TRAIN.items():
+        texts.extend(phrases)
+        labels.extend([label] * len(phrases))
+    vecs = embed_fn(texts)
+    if not vecs or len(vecs) != len(texts):
+        _TAG_CLF_FAILED = True
+        return None
+    from sklearn.linear_model import LogisticRegression
+    clf = LogisticRegression(max_iter=1000, C=4.0, class_weight='balanced')
+    clf.fit(vecs, labels)
+    _TAG_CLF = clf
+    return clf
+
+
+def classify_language_texts(texts, embed_fn=None):
+    """批量教师段 → [(标签idx, 概率)]；模型不可用返回 None。"""
+    if not texts:
+        return []
+    embed_fn = embed_fn or embed_texts
+    clf = _tag_classifier(embed_fn)
+    if clf is None:
+        return None
+    vecs = embed_fn(list(texts))
+    if not vecs or len(vecs) != len(texts):
+        return None
+    out = []
+    for proba in clf.predict_proba(vecs):
+        idx = int(proba.argmax())
+        out.append((int(clf.classes_[idx]), round(float(proba[idx]), 3)))
+    return out

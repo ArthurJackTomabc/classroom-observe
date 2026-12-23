@@ -282,7 +282,21 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
     if lang not in WORDS:
         lang = 'zh'
     W = WORDS[lang]
+    # bge 标签分类器批量预判教师段（规则弃权时补标，见 small_models）
+    model_tags = {}
+    if lang == 'zh':
+        try:
+            from pipeline import small_models as _SM
+            if _SM.enabled():
+                t_idx = [i for i, cl in enumerate(clusters) if cl == 0]
+                preds = _SM.classify_language_texts(
+                    [segments[i][2] for i in t_idx])
+                if preds:
+                    model_tags = dict(zip(t_idx, preds))
+        except Exception as e:
+            print(f'[fuse] 标签分类器不可用，仅规则打标: {e}')
     rows = []
+    tag_filled = 0
     for i, ((a, b, text), cl) in enumerate(zip(segments, clusters)):
         is_teacher = (cl == 0)
         t2 = (dual[i] if i < len(dual) else '') if isinstance(dual, list) else ((dual.get(i) if dual else None) or '')
@@ -291,6 +305,11 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
         q = _tag_question(text, t2 or '', W, lang) if is_teacher else -1
         if is_teacher:
             lg = _tag_language(text, t2 or '', W, lang)
+            if lg == -1 and i in model_tags:
+                m_label, m_prob = model_tags[i]
+                if m_label != -1 and m_prob >= 0.55:
+                    lg = m_label
+                    tag_filled += 1
             if lg == -1 and q >= 0:
                 lg = 11  # 一般提问（六类用语之一，无其他功能标签时）
         else:
@@ -314,7 +333,9 @@ def tag_rows(segments, clusters, dual=None, lang=None, speaker_info=None):
             'student_speakers': (speaker_info or {}).get(
                 'student_speakers') or [],
             'speaker_unknown': [i for i, cl in enumerate(clusters)
-                                if cl == -1 and not rows[i][3]]}
+                                if cl == -1 and not rows[i][3]],
+            'tag_model': {'available': bool(model_tags),
+                          'filled': tag_filled}}
     return rows, meta
 
 

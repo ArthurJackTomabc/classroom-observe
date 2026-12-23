@@ -104,6 +104,22 @@ def test_student_greeting():
     print("ok student_greeting")
 
 
+def test_tag_model_fills_rule_abstain():
+    # 规则弃权的变体说法由 bge 分类器补标；低概率/无功能不补
+    from pipeline import small_models as SM
+    orig = SM.classify_language_texts
+    SM.classify_language_texts = lambda texts: [(9, 0.8), (-1, 0.9), (10, 0.4)]
+    try:
+        segs = [[0, 3, "这个想法太妙了"], [3, 6, "把课本翻到第五页"],
+                [6, 9, "嗯这个嘛"]]
+        rows, meta = fuse.tag_rows(segs, [0, 0, 0], lang="zh")
+        assert rows[0][5] == 9 and rows[1][5] == -1 and rows[2][5] == -1, rows
+        assert meta["tag_model"]["filled"] == 1, meta
+    finally:
+        SM.classify_language_texts = orig
+    print("ok tag_model_fill")
+
+
 def test_build_acts_coverage():
     # 构造：教师讲解 0-60s，间隙 60-90s（伏案+独立完成练习→自主学习），教师 90-120s
     rows = [
@@ -218,6 +234,7 @@ if __name__ == "__main__":
     test_en_question_words()
     test_tag_rows_teacher()
     test_student_greeting()
+    test_tag_model_fills_rule_abstain()
     test_build_acts_coverage()
     test_student_block_stage_share()
     test_en_hyphen_boundary()
