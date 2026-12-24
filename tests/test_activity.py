@@ -481,6 +481,63 @@ def test_podium_tracking_stage():
     print("ok podium_tracking")
 
 
+def test_ollama_auto_probe_and_chunks():
+    """本机 Ollama gemma4:e4b 自动探测 + 分块抽取 + 重叠去重；
+    探测不到/关闭时回退 None 不报错。"""
+    import io, json as _json
+    rows = [[10, 16, "前后左右凑一凑，把想法碰一碰", True, -1, -1, []],
+            [700, 706, "都停下来，看黑板", True, -1, -1, []]]
+    calls = []
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else req
+        calls.append(url)
+        if url.endswith("/api/tags"):
+            return _Resp(_json.dumps(
+                {"models": [{"name": "gemma4:e4b"}]}).encode())
+        body = _json.loads(req.data.decode())
+        assert body["think"] is False and body["options"]["temperature"] == 0
+        assert body["format"]["required"] == ["events"]
+        # 两块都返回同一条讨论事件（模拟重叠区重复抽取）+ 结束事件
+        content = _json.dumps({"events": [
+            {"start": 10, "end": 16, "activity": "小组讨论",
+             "kind": "start", "expected_seconds": 300,
+             "confidence": 0.9, "evidence": "前后左右凑一凑，把想法碰一碰"},
+            {"start": 700, "end": 706, "activity": "小组讨论",
+             "kind": "end", "expected_seconds": None,
+             "confidence": 0.9, "evidence": "都停下来，看黑板"}]},
+            ensure_ascii=False)
+        return _Resp(_json.dumps(
+            {"message": {"content": content}}).encode())
+
+    orig = A.urllib.request.urlopen
+    A.urllib.request.urlopen = fake_urlopen
+    try:
+        meta = {}
+        events = A._llm_events(rows, 1200, meta)
+    finally:
+        A.urllib.request.urlopen = orig
+    assert events is not None and len(events) == 2, events
+    assert meta["llm"]["model"] == "gemma4:e4b"
+    assert meta["llm"]["chunks"] == 2 and meta["llm"]["events"] == 2
+
+    # 关闭开关：不探测直接回退
+    import os
+    os.environ["CLASSROOM_OLLAMA"] = "0"
+    try:
+        assert A._llm_events(rows, 1200, {}) is None
+    finally:
+        del os.environ["CLASSROOM_OLLAMA"]
+    print("ok ollama_probe_chunks")
+
+
 if __name__ == "__main__":
     test_self_vs_test()
     test_discussion_with_teacher_interjection()
@@ -504,4 +561,5 @@ if __name__ == "__main__":
     test_distinct_student_speakers()
     test_llm_evidence_and_merge()
     test_podium_tracking_stage()
+    test_ollama_auto_probe_and_chunks()
     print("ALL PASS")

@@ -508,5 +508,6 @@ def build_payload(name, dur, rows, acts, video_id, src, meta=None):
             'small_model_candidates': meta.get(
                 'small_model_candidates', []),
             'tag_model': meta.get('tag_model'),
+            'llm': meta.get('llm'),
         },
     }

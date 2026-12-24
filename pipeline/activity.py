@@ -421,12 +421,18 @@ def _parse_llm_events(raw, dur, rows=None):
     """
     if not raw:
         return []
-    m = re.search(r'\[.*\]', raw, re.S)
-    if not m:
-        return []
+    items = None
     try:
-        items = json.loads(m.group(0))
+        data = json.loads(raw)
+        items = data.get('events') if isinstance(data, dict) else data
     except (ValueError, TypeError):
+        m = re.search(r'\[.*\]', raw, re.S)
+        if m:
+            try:
+                items = json.loads(m.group(0))
+            except (ValueError, TypeError):
+                items = None
+    if not isinstance(items, list):
         return []
     out = []
     for it in items if isinstance(items, list) else []:
@@ -469,44 +475,156 @@ def _parse_llm_events(raw, dur, rows=None):
     return out
 
 
-def _llm_events(rows, dur):
-    """配置了 CLASSROOM_LLM_* 时用语义模型抽取指令事件；失败返回 None 走规则。
+_LLM_PROMPT = (
+    '下面是一节课一段时间的语音转写（带时间与说话人）。请抽取教师组织'
+    '课堂活动的指令事件，只输出 JSON，不要解释。格式：'
+    '{"events":[{"start":指令开始秒,"end":指令结束秒,'
+    '"activity":"上台分享/自主学习/小组讨论/随堂测试",'
+    '"kind":"start或end（end表示活动结束指令）",'
+    '"expected_seconds":教师提到的预计时长秒数或null,'
+    '"confidence":0到1,'
+    '"evidence":"教师原话逐字摘录，不要改写概括，系统会与转写逐字核对，'
+    '对不上的事件会被丢弃"}]}。没有指令事件时输出 {"events":[]}。'
+    '注意区分：独立完成练习是自主学习不是测试；限时答题/不许交流是随堂测试；'
+    '请看黑板是授课不是上台分享；提到下节课/考试规则/假设情形不算正在组织的活动；'
+    '“先独立思考然后小组讨论”是两个先后事件，分别给出。\n\n')
 
-    注意：会把转写文本发送到所配置的接口。本地部署（Ollama 等）不出网；
-    配置云端 API 前请确认学校/家长授权与数据合规。
+_LLM_SCHEMA = {
+    'type': 'object',
+    'properties': {'events': {'type': 'array', 'items': {
+        'type': 'object',
+        'properties': {
+            'start': {'type': 'number'}, 'end': {'type': 'number'},
+            'activity': {'type': 'string'}, 'kind': {'type': 'string'},
+            'expected_seconds': {'type': ['number', 'null']},
+            'confidence': {'type': 'number'},
+            'evidence': {'type': 'string'}},
+        'required': ['start', 'end', 'activity', 'kind', 'evidence']}}},
+    'required': ['events']}
+
+
+def _ollama_probe():
+    """探测本机 Ollama 并选模型；不可用返回 (None, None)。
+
+    默认只认 gemma4:e4b（用户本地已装的模型），避免误用机器上
+    其他用途的模型；CLASSROOM_OLLAMA_MODEL 可指定别的，
+    CLASSROOM_OLLAMA=0 关闭自动探测，CLASSROOM_OLLAMA_URL
+    可指向局域网另一台机器。探测失败不缓存，下次分析再试。
+    """
+    if os.environ.get('CLASSROOM_OLLAMA', '1') == '0':
+        return None, None
+    base = os.environ.get(
+        'CLASSROOM_OLLAMA_URL', 'http://127.0.0.1:11434').rstrip('/')
+    want = os.environ.get('CLASSROOM_OLLAMA_MODEL', 'gemma4:e4b')
+    try:
+        with urllib.request.urlopen(base + '/api/tags', timeout=2) as resp:
+            tags = json.loads(resp.read().decode('utf-8'))
+    except Exception:
+        return None, None
+    names = [m.get('name') for m in tags.get('models', [])]
+    if want in names:
+        return base, want
+    print(f'[activity] 本机 Ollama 无 {want}（现有 {names}），'
+          '跳过语义抽取；可用 CLASSROOM_OLLAMA_MODEL 指定')
+    return None, None
+
+
+def _llm_chunk_ollama(base, model, lines):
+    body = json.dumps({
+        'model': model, 'stream': False, 'think': False,
+        'format': _LLM_SCHEMA, 'keep_alive': '10m',
+        'options': {'temperature': 0, 'num_ctx': 16384,
+                    'num_predict': 2048},
+        'messages': [{'role': 'user',
+                      'content': _LLM_PROMPT + '\n'.join(lines)}],
+    }).encode()
+    req = urllib.request.Request(
+        base + '/api/chat', data=body,
+        headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        data = json.loads(resp.read().decode('utf-8'))
+    return data['message']['content']
+
+
+def _llm_events(rows, dur, meta=None):
+    """语义模型抽取指令事件；失败返回 None 走规则。
+
+    两条路径：配置了 CLASSROOM_LLM_BASE_URL/MODEL 时走 OpenAI
+    兼容接口（整节一次）；否则自动探测本机 Ollama（默认
+    gemma4:e4b），按 10 分钟分块、块间重叠 60 秒逐块抽取——
+    整节转写一次塞入会超默认上下文被截断，分块也让每块的
+    指令判断更聚焦。注意：转写文本会发送到所配置接口；本地
+    Ollama 不出网，配置云端 API 前请确认授权与数据合规。
     """
     base = os.environ.get('CLASSROOM_LLM_BASE_URL', '').rstrip('/')
     model = os.environ.get('CLASSROOM_LLM_MODEL', '')
-    if not base or not model:
+    stats = {'model': None, 'chunks': 0, 'events': 0, 'failed_chunks': 0}
+    if base and model:
+        stats['model'] = model
+        lines = [f"[{r[0]:.0f}-{r[1]:.0f}][{'教师' if r[3] else '学生'}]{r[2]}"
+                 for r in rows if r[2].strip()]
+        body = json.dumps({'model': model, 'temperature': 0,
+                           'messages': [{'role': 'user',
+                                         'content': _LLM_PROMPT
+                                         + '\n'.join(lines)}]}).encode()
+        req = urllib.request.Request(
+            base + '/chat/completions', data=body,
+            headers={'Content-Type': 'application/json'})
+        key = os.environ.get('CLASSROOM_LLM_API_KEY', '')
+        if key:
+            req.add_header('Authorization', 'Bearer ' + key)
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            raw = data['choices'][0]['message']['content']
+        except Exception as e:
+            print(f'[activity] 语义模型抽取失败，回退规则: {e}')
+            if meta is not None:
+                meta['llm'] = stats
+            return None
+        stats['chunks'] = 1
+        events = _parse_llm_events(raw, dur, rows=rows)
+        stats['events'] = len(events)
+        if meta is not None:
+            meta['llm'] = stats
+        return events or None
+
+    base, model = _ollama_probe()
+    if not base:
+        if meta is not None:
+            meta['llm'] = stats
         return None
-    lines = [f"[{r[0]:.0f}-{r[1]:.0f}][{'教师' if r[3] else '学生'}]{r[2]}"
-             for r in rows if r[2].strip()]
-    prompt = (
-        '下面是一节课的语音转写（带时间与说话人）。请抽取教师组织课堂活动的指令事件，'
-        '只输出 JSON 数组，不要解释。每项字段：start（指令开始秒）, end（指令结束秒）, '
-        'activity（上台分享/自主学习/小组讨论/随堂测试）, kind（start 或 end，'
-        'end 表示活动结束指令）, expected_seconds（教师提到的预计时长秒数，没有则 null）, '
-        'confidence（0-1）, evidence（教师原话逐字摘录，不要改写概括，'
-        '系统会与转写逐字核对，对不上的事件会被丢弃）。'
-        '注意区分：独立完成练习是自主学习不是测试；限时答题/不许交流是随堂测试；'
-        '请看黑板是授课不是上台分享；提到下节课/考试规则/假设情形不算正在组织的活动；'
-        '“先独立思考然后小组讨论”是两个先后事件。\n\n' + '\n'.join(lines))
-    body = json.dumps({'model': model, 'temperature': 0,
-                       'messages': [{'role': 'user', 'content': prompt}]}).encode()
-    req = urllib.request.Request(base + '/chat/completions', data=body,
-                                 headers={'Content-Type': 'application/json'})
-    key = os.environ.get('CLASSROOM_LLM_API_KEY', '')
-    if key:
-        req.add_header('Authorization', 'Bearer ' + key)
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-        raw = data['choices'][0]['message']['content']
-    except Exception as e:
-        print(f'[activity] 语义模型抽取失败，回退规则: {e}')
-        return None
-    events = _parse_llm_events(raw, dur, rows=rows)
-    return events or None
+    stats['model'] = model
+    print(f'[activity] 本机 Ollama {model} 语义抽取指令事件（分块）…')
+    events, t = [], 0.0
+    while t < dur:
+        chunk = [r for r in rows if r[2].strip()
+                 and t - 60 <= r[0] < t + 600]
+        if chunk:
+            lines = [f"[{r[0]:.0f}-{r[1]:.0f}]"
+                     f"[{'教师' if r[3] else '学生'}]{r[2]}" for r in chunk]
+            stats['chunks'] += 1
+            try:
+                raw = _llm_chunk_ollama(base, model, lines)
+                events.extend(_parse_llm_events(raw, dur, rows=rows))
+            except Exception as e:
+                stats['failed_chunks'] += 1
+                print(f'[activity] Ollama 分块抽取失败（{t:.0f}s 起）: {e}')
+        t += 600
+    # 重叠区同一指令会被抽两次：同活动 30 秒内去重（与规则合并同口径）
+    dedup = []
+    for e in sorted(events, key=lambda x: x['start']):
+        if any(m['kind'] == e['kind'] and m.get('act') == e.get('act')
+               and abs(m['start'] - e['start']) < 30 for m in dedup):
+            continue
+        dedup.append(e)
+    stats['events'] = len(dedup)
+    print(f"[activity] Ollama 抽取完成：{stats['chunks']} 块，"
+          f"证据核对后事件 {len(dedup)} 条，"
+          f"失败块 {stats['failed_chunks']}")
+    if meta is not None:
+        meta['llm'] = stats
+    return dedup or None
 
 
 def _merge_events(rule_events, llm_events):
@@ -940,7 +1058,8 @@ def build_acts(rows, windows, dur, meta=None):
     rule_events = extract_instruction_events(rows, dual, lang)
     rule_events = augment_small_model_events(rows, dual, lang,
                                              rule_events, meta)
-    events, source = _merge_events(rule_events, _llm_events(rows, dur))
+    events, source = _merge_events(rule_events,
+                                   _llm_events(rows, dur, meta))
     sm = meta.get('small_models') or {}
     if sm.get('added') or sm.get('boosted'):
         source += '+small'

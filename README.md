@@ -41,7 +41,8 @@ python server.py
 | `CLASSROOM_ENHANCE` | 0 | 设为 1 开启音频高通与降噪，可能损伤人声，需对比验证 |
 | `CLASSROOM_CACHE_VERSION` | 4 | 手动变更以强制刷新中间缓存 |
 | `CLASSROOM_CAMPP_MODEL` | `models/3dspeaker_speech_campplus_sv_zh_en_16k_common.onnx` | CAM++ 声纹模型路径 |
-| `CLASSROOM_LLM_BASE_URL` / `CLASSROOM_LLM_MODEL` / `CLASSROOM_LLM_API_KEY` | 未设置（关闭） | 可选：OpenAI 兼容语义模型抽取活动指令事件，如本地 Ollama `http://localhost:11434/v1`。设置后转写文本会发送到该接口，云端 API 需先确认授权与合规；失败自动回退规则 |
+| 本机 Ollama（自动探测） | 装有 `gemma4:e4b` 时自动启用 | 语义抽取活动指令事件：按 10 分钟分块调用 `/api/chat`（关思考、JSON Schema 约束输出、温度 0），与规则事件取并集，证据原话逐字核对。`CLASSROOM_OLLAMA=0` 关闭，`CLASSROOM_OLLAMA_MODEL` 换模型，`CLASSROOM_OLLAMA_URL` 指向局域网其他机器；探测不到自动回退规则 |
+| `CLASSROOM_LLM_BASE_URL` / `CLASSROOM_LLM_MODEL` / `CLASSROOM_LLM_API_KEY` | 未设置 | 可选：OpenAI 兼容接口语义抽取（优先级高于 Ollama 自动探测）。设置后转写文本会发送到该接口，云端 API 需先确认授权与合规；失败自动回退规则 |
 
 缓存按视频内容和配置校验；替换同路径模型文件后，请更改缓存版本。重名上传会保存为新文件。旧报告可保留。
 
@@ -70,7 +71,7 @@ python server.py
 
 活动段（教师授课/上台分享/自主学习/小组讨论/随堂测试）由 `pipeline/activity.py` 判定：先从教师转写抽取指令事件（活动类型、预计时长、结束指令，带否定/将来时/回顾语境防护），再以 5 秒窗口融合多类证据打分，最后用带转移惩罚的状态机解码。证据包括教师/学生语音与学生碎语密度、伏案比例、讲台区人数与站立人数，以及两类新增信号：声学特征（`pipeline/acoustic.py`，持续中低能量嗡嗡声与“有声但转不出来”的部分指向多人低声讨论，区分讨论与静默类活动）和不同学生说话人数（CAM++ 学生段子聚类，区分一名学生上台讲与多名学生轮替讨论；log-mel 回退时无此信号、保持中性）。活动状态持续到结束指令或新指令，教师巡视指导、提醒时间等插话不会切碎活动段；“独立完成练习”判自主学习而非随堂测试，“请看黑板”不判上台分享。报告 payload 的 `meta.instruction_events` 与 `meta.activity_confidence` 记录指令证据与每段置信度，低置信段在原因中标注需复核；`meta.activity_windows` / `meta.acoustic_windows` 落盘窗口级特征，供后续训练与评估。
 
-可选配置语义模型（见参数表 `CLASSROOM_LLM_*`）用大模型语义抽取指令事件，适合指令说法多变的课堂；默认关闭，纯本地规则运行。开启后与规则事件取并集（重复事件互证加成，语义模型独有事件强度封顶），且每条事件的证据原话会与转写核对，对不上的丢弃，防止幻觉指令进入判定。
+本机装有 Ollama 且有 `gemma4:e4b` 模型时，自动用它分块语义抽取指令事件（见参数表）；没有则纯本地规则运行，也可配置 `CLASSROOM_LLM_*` 走其他 OpenAI 兼容接口。开启后与规则事件取并集（重复事件互证加成，语义模型独有事件强度封顶），且每条事件的证据原话会与转写核对，对不上的丢弃，防止幻觉指令进入判定。
 
 ## 小模型三路投票（1G 内）
 
