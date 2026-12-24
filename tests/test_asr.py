@@ -27,7 +27,7 @@ def _mock_model(detected='en'):
 
 
 def _run(m, audio_sec=5, **kw):
-    with patch.object(asr, '_load_model', return_value=m), \
+    with patch.object(asr, '_get_model', return_value=m), \
          patch('faster_whisper.audio.decode_audio',
                return_value=np.zeros(16000 * audio_sec, np.float32)), \
          patch('faster_whisper.vad.get_speech_timestamps', return_value=_VAD):
@@ -95,7 +95,7 @@ def test_vad_region_segmentation():
 def test_short_region_skipped():
     vad = [{'start': 0, 'end': 3200}]  # 0.2s < 0.3s 阈值
     m = _mock_model('en')
-    with patch.object(asr, '_load_model', return_value=m), \
+    with patch.object(asr, '_get_model', return_value=m), \
          patch('faster_whisper.audio.decode_audio', return_value=np.zeros(16000, np.float32)), \
          patch('faster_whisper.vad.get_speech_timestamps', return_value=vad):
         result = asr.transcribe('example.wav')
@@ -111,7 +111,7 @@ def test_recover_gaps_whisper_absolute_timestamps():
             return iter([SimpleNamespace(start=0, end=dur / 2, text=' recovered '),
                          SimpleNamespace(start=dur / 2, end=dur + 5, text=' tail ')]), \
                 SimpleNamespace(language='en', duration=dur, language_probability=0.99)
-    with patch.object(asr, '_load_model', return_value=Model()), \
+    with patch.object(asr, '_get_model', return_value=Model()), \
          patch.object(asr, '_MODEL_CACHE', Model()), \
          patch('pipeline.vad.uncovered_speech', return_value=[(10.0, 14.0)]), \
          patch('pipeline.vad.read_wav', return_value=np.zeros(16000 * 20, np.float32)):
@@ -125,6 +125,14 @@ def test_recover_gaps_whisper_no_gaps():
         assert asr.recover_gaps_whisper('x.wav', [[0, 9, 'a']], lang='en') == []
 
 
+def test_split_words_by_pause():
+    W = lambda word, a, b: SimpleNamespace(word=word, start=a, end=b)
+    words = [W(' Work', 0.0, 0.4), W(' in', 0.4, 0.6), W(' pairs.', 0.6, 1.0),
+             W(' I', 2.2, 2.4), W(' think', 2.4, 2.8), W(' so.', 2.8, 3.1)]
+    rows = asr._split_words(words, off=10.0, lo=10.0, hi=14.0)
+    assert rows == [[10.0, 11.0, 'Work in pairs.'], [12.2, 13.1, 'I think so.']], rows
+
+
 if __name__ == '__main__':
     test_auto_detect_injects_prompt()
     test_auto_detect_zh_prompt()
@@ -134,4 +142,5 @@ if __name__ == '__main__':
     test_short_region_skipped()
     test_recover_gaps_whisper_absolute_timestamps()
     test_recover_gaps_whisper_no_gaps()
+    test_split_words_by_pause()
     print('ALL PASS')

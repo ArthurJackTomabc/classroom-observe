@@ -29,32 +29,135 @@ WIN = 2.0
 _ZONE_FALLBACK = 0.32
 
 
+_EFFECTIVE_MODEL = None
+
+
+def effective_model():
+    return _EFFECTIVE_MODEL or C.YOLO_MODEL
+
+
+def _fallback_n():
+    """默认 s 模型文件缺失但旧 n 模型在时回退 n，不让升级默认值
+    把已有部署打挂；报告 meta 会如实记录实际用的模型。"""
+    global _EFFECTIVE_MODEL
+    if C.YOLO_MODEL == "yolo11n-pose":
+        return None
+    n_onnx = os.path.join(C.MODELS, "weights", "yolo11n-pose.onnx")
+    if os.path.exists(n_onnx):
+        print(f"[vision] {C.YOLO_MODEL} 模型文件缺失，回退 yolo11n-pose；"
+              "按 README 下载 s 模型可获得更好检出")
+        _EFFECTIVE_MODEL = "yolo11n-pose"
+        return n_onnx
+    return None
+
+
+def _download_pt(pt):
+    """从 Ultralytics 官方发布下载 pt 权重（s 约 20MB）。"""
+    if os.environ.get("CLASSROOM_YOLO_DOWNLOAD", "1") != "1":
+        return False
+    import urllib.request
+    url = ("https://github.com/ultralytics/assets/releases/download/"
+           f"v8.3.0/{C.YOLO_MODEL}.pt")
+    try:
+        os.makedirs(os.path.dirname(pt), exist_ok=True)
+        print(f"[vision] 下载 {C.YOLO_MODEL}.pt …")
+        tmp = pt + ".part"
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "classroom-observe"})
+        with urllib.request.urlopen(req, timeout=180) as resp, \
+                open(tmp, "wb") as f:
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                f.write(chunk)
+        if os.path.getsize(tmp) < 1024 * 1024:
+            os.remove(tmp)
+            print(f"[vision] {C.YOLO_MODEL}.pt 下载不完整，已丢弃")
+            return False
+        os.replace(tmp, pt)
+        return True
+    except Exception as e:
+        print(f"[vision] {C.YOLO_MODEL}.pt 下载失败: {e}")
+        return False
+
+
 def ensure_onnx():
-    """pt → onnx 一次性导出（torch 仅在此使用）。"""
+    """pt → onnx 导出（torch 仅在此使用）。onnx 输入尺寸与配置不一致时
+    自动重导出，不让改 CLASSROOM_YOLO_IMGSZ 的用户陷入手动删文件死胡同。
+    默认 s 模型缺失时先尝试官方下载+导出，仍不可用则回退已有 n 模型。"""
+    global _EFFECTIVE_MODEL
     onnx = C.yolo_onnx_path()
     if os.path.exists(onnx):
-        return onnx
+        try:
+            import onnxruntime as ort
+            shape = ort.InferenceSession(
+                onnx, providers=["CPUExecutionProvider"]).get_inputs()[0].shape
+            if len(shape) == 4 and isinstance(shape[2], int) and shape[2] != C.YOLO_IMGSZ:
+                print(f"[vision] onnx 输入 {shape[2]} 与配置 imgsz={C.YOLO_IMGSZ} "
+                      "不一致，重新导出")
+                os.remove(onnx)
+            else:
+                _EFFECTIVE_MODEL = C.YOLO_MODEL
+                return onnx
+        except Exception:
+            _EFFECTIVE_MODEL = C.YOLO_MODEL
+            return onnx
     pt = C.yolo_pt_path()
     if not os.path.exists(pt):
-        raise FileNotFoundError(
-            f"YOLO 模型缺失：{pt}\n请按 README 下载 {C.YOLO_MODEL}.pt 后重试，"
-            f"或用 CLASSROOM_YOLO_MODEL 指向已有模型。")
-    from ultralytics import YOLO
-    YOLO(pt).export(format="onnx", imgsz=C.YOLO_IMGSZ, opset=13, simplify=True)
-    return onnx
+        _download_pt(pt)
+    if os.path.exists(pt):
+        try:
+            from ultralytics import YOLO
+            exported = YOLO(pt).export(format="onnx", imgsz=C.YOLO_IMGSZ,
+                                       opset=13, simplify=True)
+            # 导出文件位置随 ultralytics 版本而异，以返回值准并归位
+            if exported and os.path.isfile(str(exported)) \
+                    and os.path.abspath(str(exported)) != os.path.abspath(onnx):
+                os.replace(str(exported), onnx)
+            if not os.path.isfile(onnx):
+                raise FileNotFoundError(f"导出未生成 {onnx}")
+            _EFFECTIVE_MODEL = C.YOLO_MODEL
+            return onnx
+        except Exception as e:
+            print(f"[vision] {C.YOLO_MODEL} 导出 onnx 失败（{e}），"
+                  "可 pip install ultralytics 后重试")
+    fallback = _fallback_n()
+    if fallback:
+        return fallback
+    raise FileNotFoundError(
+        f"YOLO 模型缺失：{pt}\n请按 README 下载 {C.YOLO_MODEL}.pt 并导出 onnx，"
+        f"或用 CLASSROOM_YOLO_MODEL 指向已有模型（如 yolo11n-pose）。")
+
+
+_SESSION_CACHE = {}
 
 
 def _session():
+    """模块级缓存 session（连续分析多节不重载模型）；GPU provider
+    创建失败逐级降级 CPU，不整节报错。"""
+    key = (ensure_onnx(), C.YOLO_IMGSZ)
+    if key in _SESSION_CACHE:
+        return _SESSION_CACHE[key]
     from pipeline.cuda_setup import setup as _cuda_setup
     _cuda_setup()
     import onnxruntime as ort
     avail = ort.get_available_providers()
     prefer = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if p in avail]
-    providers = (prefer + ["CPUExecutionProvider"])[:2] if prefer else ["CPUExecutionProvider"]
     so = ort.SessionOptions()
     so.log_severity_level = 3
-    sess = ort.InferenceSession(ensure_onnx(), sess_options=so, providers=providers)
-    return sess, sess.get_providers()[0]
+    last_err = None
+    for providers in ([[p, "CPUExecutionProvider"] for p in prefer]
+                      + [["CPUExecutionProvider"]]):
+        try:
+            sess = ort.InferenceSession(key[0], sess_options=so, providers=providers)
+            result = (sess, sess.get_providers()[0])
+            _SESSION_CACHE[key] = result
+            return result
+        except Exception as e:
+            last_err = e
+            print(f"[vision] provider {providers} 初始化失败（{e}），降级")
+    raise RuntimeError(f"YOLO 推理后端初始化失败: {last_err}")
 
 
 def _letterbox(im, size):
@@ -171,18 +274,24 @@ def _person_flags(k):
         no_corroboration = nose[2] <= .3 and e[2] <= .3
         return above_head or elbow_up or no_corroboration
     raised = _raised(l_w, l_sh, l_e) or _raised(r_w, r_sh, r_e)
-    # 伏案：鼻明显低于肩线（0.25 倍尺度）+ 腕在肩髋之间（桌面高度带）
-    head_down = nose[2] > .3 and l_sh[2] > .3 and nose[1] > l_sh[1] + 0.25 * scale
+    # 伏案：低头 + 腕在桌面高度带。远景学生关键点噪声大，单一硬阈值
+    # 会让 write_ratio 常年为 0（真实英语课实测）；改为两档证据：
+    # 明显低头（0.22）+ 任一腕在桌面带，或轻微低头（0.12）+ 双腕都在桌面带。
     def _wrist_desk(w):
         return (w[2] > .3 and l_sh[2] > .3 and hip[2] > .3
                 and l_sh[1] + 0.2 * scale < w[1] < hip[1])
-    write_pose = head_down and (_wrist_desk(l_w) or _wrist_desk(r_w))
+    head_drop = (nose[1] - l_sh[1]) / scale if (nose[2] > .3 and l_sh[2] > .3) else -1
+    desk_l, desk_r = _wrist_desk(l_w), _wrist_desk(r_w)
+    write_pose = ((head_drop > 0.22 and (desk_l or desk_r))
+                  or (head_drop > 0.12 and desk_l and desk_r))
     stand, visible = _standing_candidate(k)
     hip_y = float(hip[1]) if hip[2] > .3 else None
     head_y = float(nose[1]) if nose[2] > .3 else (float(min(l_sh[1], r_sh[1]))
                                                 if min(l_sh[2], r_sh[2]) > .3 else None)
     torso = float(scale)
-    vis_y = [float(k[i][1]) for i in (0, 5, 6, 9, 10, 11, 12) if k[i][2] > .3]
+    # top_y 不含腕：举手学生腕部远高于头部，含腕会把举手学生划进讲台区、
+    # 举手计数被自己吃掉
+    vis_y = [float(k[i][1]) for i in (0, 5, 6, 11, 12) if k[i][2] > .3]
     top_y = min(vis_y) if vis_y else None
     return int(raised), int(write_pose), int(stand), int(visible), hip_y, head_y, torso, top_y
 
@@ -221,10 +330,150 @@ def _frame_stats(kpts, zone_y=None, box_h=None, img_h=None):
         if hip_y is not None:
             out["hips"].append(hip_y)
         if head_y is not None:
+            # heads/torsos 成对 append：_estimate_zone 用同一人的头+躯干，
+            # 错位会把 zone 估偏
             out["heads"].append(head_y)
-        out["torsos"].append(torso)
+            out["torsos"].append(torso)
     out["hip_med"] = float(np.median(out["hips"])) if out["hips"] else None
     return out
+
+
+def _person_descriptor(k, zone_y, box_h=None, img_h=None):
+    """单人关键点 → 追踪用描述子（中心/上沿/身高/站立/是否讲台区）。"""
+    _raised, _write, stand, _vis, hip_y, head_y, _torso, top_y = _person_flags(k)
+    visible = k[k[:, 2] > 0.3]
+    if visible.shape[0] < 3:
+        return None
+    cx = float(np.median(visible[:, 0]))
+    cy = float(np.median(visible[:, 1]))
+    bottom = float(np.max(visible[:, 1]))
+    top = top_y if top_y is not None else float(np.min(visible[:, 1]))
+    in_zone = zone_y is not None and top < zone_y
+    if box_h is not None and img_h and box_h > 0.5 * img_h:
+        in_zone = True
+    return {'cx': cx, 'cy': cy, 'top_y': top,
+            'height': max(bottom - top, 1.0),
+            'standing': int(stand), 'in_zone': bool(in_zone)}
+
+
+def track_persons(per_frame_persons, fps, zone_y, img_h, dur, win=WIN):
+    """跨帧人物追踪 → (每窗口讲台迁移特征, 疑似学生上台事件列表)。
+
+    只认一种强信号：轨迹出生在学生区、持续存在，随后中心明显上移
+    （或身高明显变大，即走向讲台/镜头）并进入讲台区停留。出生在
+    讲台区的轨迹视为教师（巡视后返回讲台也不会误报学生上台）；
+    前排学生站起来 top_y 擦过边界但中心没上移，不计数。
+    1fps 下座位区身份互换不可避免，但不影响“有人从学生区走到
+    讲台区”这一迁移事件本身。信号缺失时全零，活动打分保持中性。
+    """
+    n_win = max(1, int(np.ceil(dur / win)))
+    win_feats = [{'podium_student': 0, 'podium_arrival': 0,
+                  'podium_standing': 0} for _ in range(n_win)]
+    events = []
+    tracks = []
+    next_id = 1
+    frame_dt = 1.0 / max(fps, 1e-6)
+    for fi, persons in enumerate(per_frame_persons):
+        t = fi * frame_dt
+        wi = min(int(t // win), n_win - 1)
+        # 贪心匹配：距离（按画面高归一）+ 身高比变化
+        pairs = []
+        for ti, tr in enumerate(tracks):
+            if t - tr['last_t'] > 3.5:
+                continue
+            for pi, p in enumerate(persons):
+                dist = float(np.hypot(p['cx'] - tr['cx'],
+                                      p['cy'] - tr['cy'])) / max(img_h, 1)
+                if dist > 0.22:
+                    continue
+                size_cost = abs(np.log(max(p['height'], 1.0)
+                                       / max(tr['height'], 1.0)))
+                pairs.append((dist + 0.3 * size_cost, ti, pi))
+        pairs.sort()
+        matched_t, matched_p = set(), set()
+        assignments = []
+        for _cost, ti, pi in pairs:
+            if ti in matched_t or pi in matched_p:
+                continue
+            matched_t.add(ti)
+            matched_p.add(pi)
+            assignments.append((ti, pi))
+        for ti, pi in assignments:
+            tr, p = tracks[ti], persons[pi]
+            tr.update(cx=p['cx'], cy=p['cy'], height=p['height'],
+                      last_t=t, standing=p['standing'])
+            if not p['in_zone']:
+                tr['zone_consec'] = 0
+                tr['student_frames'] += 1
+                if not tr['podium']:
+                    # 起源位置只在上台前累计，避免回座后污染下一次判定
+                    tr['origin_cy_sum'] += p['cy']
+                    tr['origin_h_sum'] += p['height']
+                    tr['origin_n'] += 1
+                elif tr.get('return_since') is None:
+                    tr['return_since'] = t
+                elif t - tr['return_since'] >= frame_dt:
+                    # 回到学生区并停留 → 上台事件结束
+                    if tr.get('event') is not None:
+                        tr['event']['end'] = round(tr['return_since'], 1)
+                    tr['podium'] = False
+                    tr['event'] = None
+                    tr['return_since'] = None
+                    tr['student_frames'] = 1
+                    # 回座后起源位置重新累计（可能换了座位）
+                    tr['origin_cy_sum'] = p['cy']
+                    tr['origin_h_sum'] = p['height']
+                    tr['origin_n'] = 1
+            else:
+                tr['return_since'] = None
+                tr['zone_consec'] += 1
+                if tr['podium']:
+                    if tr.get('event') is not None:
+                        tr['event']['end'] = round(t + frame_dt, 1)
+                elif (not tr['teacher_like'] and tr['student_frames'] >= 3
+                      and tr['origin_n'] >= 3):
+                    origin_cy = tr['origin_cy_sum'] / tr['origin_n']
+                    origin_h = tr['origin_h_sum'] / tr['origin_n']
+                    moved_up = (origin_cy - p['cy'] > 0.08 * img_h
+                                or p['height'] > 1.3 * origin_h)
+                    if tr['zone_consec'] >= 2 and moved_up:
+                        tr['podium'] = True
+                        ev = {'kind': 'podium', 'label': '疑似学生上台',
+                              'start': round(t - frame_dt, 1),
+                              'end': round(t + frame_dt, 1), 'peak': 1}
+                        tr['event'] = ev
+                        events.append(ev)
+                        win_feats[wi]['podium_arrival'] = 1
+            if tr['podium'] and p['in_zone']:
+                win_feats[wi]['podium_student'] = 1
+                if p['standing']:
+                    win_feats[wi]['podium_standing'] = 1
+        for pi, p in enumerate(persons):
+            if pi in matched_p:
+                continue
+            tracks.append({
+                'id': next_id, 'cx': p['cx'], 'cy': p['cy'],
+                'height': p['height'], 'last_t': t,
+                'standing': p['standing'],
+                'teacher_like': bool(p['in_zone']),
+                'student_frames': 0 if p['in_zone'] else 1,
+                'zone_consec': 1 if p['in_zone'] else 0,
+                'origin_cy_sum': 0.0 if p['in_zone'] else p['cy'],
+                'origin_h_sum': 0.0 if p['in_zone'] else p['height'],
+                'origin_n': 0 if p['in_zone'] else 1,
+                'podium': False, 'event': None, 'return_since': None})
+            next_id += 1
+        # 长期丢失的轨迹清理（上台事件以最后出现时刻收尾）
+        alive = []
+        for tr in tracks:
+            if t - tr['last_t'] > 5.0:
+                if tr.get('event') is not None and tr['podium']:
+                    tr['event']['end'] = round(tr['last_t'] + frame_dt, 1)
+                continue
+            alive.append(tr)
+        tracks = alive
+    events = [e for e in events if e['end'] - e['start'] >= 2.0]
+    return win_feats, sorted(events, key=lambda e: e['start'])
 
 
 def _median3(vals):
@@ -342,6 +591,26 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
     print(f"[vision] 讲台区边界 y={zone_y:.0f}/{img_h} "
           f"({'自动估计' if zone_auto else ('配置' if C.TEACHER_ZONE_Y >= 0 else '兜底比例')})")
 
+    # ---- 人物追踪：学生区 → 讲台区迁移（疑似上台分享的画面证据）----
+    per_frame_persons = []
+    for item in per_frame:
+        if item is None:
+            per_frame_persons.append([])
+            continue
+        kpts, box_h = item
+        persons = []
+        for pi in range(kpts.shape[0]):
+            bh = float(box_h[pi]) if pi < len(box_h) else None
+            desc = _person_descriptor(kpts[pi], zone_y, box_h=bh, img_h=img_h)
+            if desc is not None:
+                persons.append(desc)
+        per_frame_persons.append(persons)
+    podium_feats, podium_events = track_persons(
+        per_frame_persons, fps_actual, zone_y, img_h, dur)
+    if podium_events:
+        print(f"[vision] 疑似学生上台事件 {len(podium_events)} 段: "
+              f"{[(e['start'], e['end']) for e in podium_events]}")
+
     # ---- 第 2 遍：分区统计 → 窗口聚合 ----
     agg = [{"n": [], "n_student": [], "n_tz": [], "hand": [], "write": [],
             "hip": [], "standing": [], "legs_visible": []} for _ in range(n_win)]
@@ -386,7 +655,8 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
         pos = [v for v in vals if v > 0]
         if len(pos) < max(1, int(np.ceil(frac * len(vals)))):
             return 0
-        return int(np.median(pos))
+        # 对全部帧取中位数：[0,5] 不应报 5 人
+        return int(np.median(vals))
 
     raw_n = [int(np.median(a["n"])) if a["n"] else 0 for a in agg]
     raw_ns = [int(np.median(a["n_student"])) if a["n_student"] else 0 for a in agg]
@@ -425,14 +695,21 @@ def analyze(frames_dir, dur, out_json, conf=None, progress=None):
             "hip_shift": round(100 * (hip_med - hip_base) / hip_base, 1)
                          if (hip_med is not None and hip_base) else None,
             "cut": round(cuts[wi], 3),
+            "podium_student": podium_feats[wi]["podium_student"],
+            "podium_arrival": podium_feats[wi]["podium_arrival"],
+            "podium_standing": podium_feats[wi]["podium_standing"],
         })
+    all_events = behavior_events(windows, dur,
+                                 min_windows=min(3, max(1, n_win)))
+    all_events = sorted(all_events + podium_events,
+                        key=lambda e: (e['start'], e['kind']))
     data = {"dur": dur, "win": WIN, "windows": windows, "ep": ep,
-            "model": C.YOLO_MODEL, "imgsz": size, "conf": conf,
+            "model": effective_model(), "imgsz": size, "conf": conf,
             "teacher_zone_y": round(zone_y / img_h, 3), "zone_auto": zone_auto,
-            "behavior_events": behavior_events(windows, dur,
-                                               min_windows=min(3, max(1, n_win)))}
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+            "podium_events": podium_events,
+            "behavior_events": all_events}
+    from pipeline.io_utils import atomic_write_json
+    atomic_write_json(out_json, data)
     print(f"[vision] {len(frames)} 帧 → {n_win} 窗口, 后端 {ep}, "
           f"候选事件 {len(data['behavior_events'])}, 耗时 {time.time() - t0:.1f}s")
     return data

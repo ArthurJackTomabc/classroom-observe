@@ -30,6 +30,17 @@ EN_PROMPT = (
 )
 
 
+_MODEL_CACHE = None
+
+
+def _get_model():
+    """模块级单例：主转写与补段共用同一份 Whisper，不再重复加载。"""
+    global _MODEL_CACHE
+    if _MODEL_CACHE is None:
+        _MODEL_CACHE = _load_model()
+    return _MODEL_CACHE
+
+
 def _load_model():
     _cuda_setup()
     from faster_whisper import WhisperModel
@@ -83,7 +94,7 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
     EN_PROMPT 的术语引导；此前 language=None 时 prompt 恒为 None）。
     """
     t0 = time.time()
-    model = _load_model()
+    model = _get_model()
     # 解码一次音频，语言预检与转写共用（detect_language 只接受 ndarray）
     from faster_whisper.audio import decode_audio
     audio = decode_audio(video_path, sampling_rate=16000)
@@ -94,8 +105,10 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
             det, prob, _all = model.detect_language(
                 audio=audio[:16000 * 120], vad_filter=True,
                 language_detection_segments=8)
-            language = "en" if det.startswith("en") else "zh"
-            print(f"[asr] 预检语言 {det} (置信 {prob:.2f}) → {language}")
+            # 非中英文保留原语言解码（日/韩/法语课不强制中文+数学热词），
+            # 报告侧词表按 zh/en 兜底
+            language = det if det not in ("zh", "en") else det
+            print(f"[asr] 预检语言 {det} (置信 {prob:.2f})")
         except Exception as e:
             print(f"[asr] 语言预检失败（{e}），转写时自动检测")
             language = None
@@ -110,6 +123,7 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
         audio, VadOptions(min_silence_duration_ms=400, speech_pad_ms=200,
                           max_speech_duration_s=15))
     rows = Transcript()
+    rows.failed = 0
     skipped = 0
     n_reg = max(len(vad_ts), 1)
     n_samples = len(audio)
@@ -133,6 +147,9 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
                 vad_filter=False, condition_on_previous_text=False,
                 initial_prompt=prompt, no_speech_threshold=0.6,
                 log_prob_threshold=-1.0, compression_ratio_threshold=2.4,
+                # 英文词级时间戳可靠，用来按词间停顿切分师生轮替；
+                # 中文词级切分会丢字/重字，不启用（中文走 SenseVoice 逐字切段）
+                word_timestamps=(language == "en"),
                 temperature=[0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
             for s in sub_segs:
                 text = s.text.strip()
@@ -140,10 +157,16 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
                         and getattr(s, "avg_logprob", 0.0) < -1.0):
                     skipped += 1
                     continue
-                if text:
+                if not text:
+                    continue
+                words = getattr(s, "words", None) or []
+                if language == "en" and len(words) >= 2:
+                    rows.extend(_split_words(words, off, a, b))
+                else:
                     rows.append([round(max(a, off + s.start), 2),
                                  round(min(b, off + s.end), 2), text])
         except Exception as e:
+            rows.failed += 1
             print(f"[asr] 区间转写失败 {a:.1f}-{b:.1f}s: {e}")
         if progress:
             progress((ri + 1) / n_reg)
@@ -155,7 +178,24 @@ def transcribe(video_path, out_json=None, progress=None, language=None):
     return rows
 
 
-_MODEL_CACHE = None
+def _split_words(words, off, lo, hi):
+    """英文词级时间戳 → 按词间停顿（≥0.8s）切分的子段，边界夹在 [lo, hi]。"""
+    out, cur = [], [words[0]]
+    for prev, w in zip(words, words[1:]):
+        if w.start - prev.end >= 0.8:
+            out.append(cur)
+            cur = []
+        cur.append(w)
+    out.append(cur)
+    rows = []
+    for grp in out:
+        text = "".join(w.word for w in grp).strip()
+        if text:
+            rows.append([round(max(lo, off + grp[0].start), 2),
+                         round(min(hi, off + grp[-1].end), 2), text])
+    return rows
+
+
 
 
 def recover_gaps_whisper(wav_path, segs, lang="en", min_gap=1.2):
@@ -165,7 +205,6 @@ def recover_gaps_whisper(wav_path, segs, lang="en", min_gap=1.2):
     用主引擎自身补段（关闭内部 VAD，避免缺口再被过滤掉）。
     返回 [[a, b, text], ...]（按时间排序）。
     """
-    global _MODEL_CACHE
     from pipeline.vad import uncovered_speech
     try:
         gaps = uncovered_speech(wav_path, segs, min_gap=min_gap)
@@ -175,9 +214,7 @@ def recover_gaps_whisper(wav_path, segs, lang="en", min_gap=1.2):
     if not gaps:
         return []
     print(f"[asr] VAD 发现 {len(gaps)} 段英文漏转写，whisper 补段")
-    if _MODEL_CACHE is None:
-        _MODEL_CACHE = _load_model()
-    model = _MODEL_CACHE
+    model = _get_model()
     from pipeline.vad import read_wav
     y = read_wav(wav_path)
     prompt = EN_PROMPT if lang == "en" else ZH_PROMPT

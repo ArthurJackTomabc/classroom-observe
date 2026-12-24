@@ -27,12 +27,24 @@ def test_tag_language_scoring():
     # 长段含问候+鼓励：v1 固定优先级判问候(11)，v2 按命中数应判鼓励(9)（鼓励词更多）
     idx = fuse._tag_language("同学们好，真棒很好太棒", "", W, "zh")
     assert idx == 9, f"expected 9 got {idx}"
-    # 纯问候
-    assert fuse._tag_language("同学们好", "", W, "zh") == 11
+    # 纯问候（标签 12=问候语，11 是一般提问）
+    assert fuse._tag_language("同学们好", "", W, "zh") == 12
+    assert fuse._tag_language("上课，起立", "", W, "zh") == 12
     # 感受相关（v1 从未打标）
     assert fuse._tag_language("你们觉得有趣吗", "", W, "zh") == 8
     # 无命中
     assert fuse._tag_language("幂函数的定义域是全体实数", "", W, "zh") == -1
+    # 误判回归：泛词/语境不触发标签，证据不足弃权
+    assert fuse._tag_language("我们然后把公式代进去，大家注意符号", "", W, "zh") == -1
+    assert fuse._tag_language("下课后把作业交到课代表那里", "", W, "zh") == -1
+    assert fuse._tag_language("这个方法很好理解，大家记一下", "", W, "zh") == -1
+    assert fuse._tag_language("我们总结一下今天的答案", "", W, "zh") == -1
+    assert fuse._tag_language("我觉得这个图形很有趣", "", W, "zh") == -1
+    # 第二引擎独有命中不能单独触发（幻觉词防护）
+    assert fuse._tag_language("我们继续看这道题", "同学们好", W, "zh") == -1
+    # 强模式正常命中
+    assert fuse._tag_language("请大家注意看这个图形的变化", "", W, "zh") == 7
+    assert fuse._tag_language("答对了，完全正确", "", W, "zh") == 10
     print("ok tag_language_scoring")
 
 
@@ -43,6 +55,12 @@ def test_tag_question():
     assert fuse._tag_question("我们今天学习幂函数。", "", W, "zh") == -1
     # 无问号但含疑问词（whisper 丢标点）
     assert fuse._tag_question("谁能起来回答一下", "", W, "zh") == 5
+    # 陈述句里的疑问字不是提问
+    assert fuse._tag_question("谁也不知道这个结果，没什么好说的", "", W, "zh") == -1
+    assert fuse._tag_question("这几个函数的图象都经过原点", "", W, "zh") == -1
+    # 探究式需强标记：如果/方法不算
+    assert fuse._tag_question("如果把x换成2，结果是多少呢", "", W, "zh") == 5
+    assert fuse._tag_question("为什么这个函数是增函数呢", "", W, "zh") == 6
     print("ok tag_question")
 
 
@@ -65,13 +83,48 @@ def test_tag_rows_teacher():
     clusters = [0, 1, 0]  # 教师=0
     rows, meta = fuse.tag_rows(segs, clusters, dual=None, lang="zh")
     assert rows[0][3] is True and rows[1][3] is False and rows[2][3] is True
-    assert rows[0][5] == 11  # 问候
+    assert rows[0][5] == 12  # 问候语
     assert meta["lang"] == "zh"
     print("ok tag_rows_teacher")
 
 
+def test_student_greeting():
+    # 课始起立齐说“老师好”是问候语；学生发言提到老师不算
+    segs = [[0, 2, "上课"], [2, 4, "老师好"], [4, 6, "请坐"],
+            [6, 10, "老师我觉得这道题应该这样做"]]
+    clusters = [0, 1, 0, 1]
+    rows, _ = fuse.tag_rows(segs, clusters, dual=None, lang="zh")
+    assert rows[0][5] == 12 and rows[2][5] == 12, rows
+    assert rows[1][3] is False and rows[1][5] == 12, rows
+    assert rows[3][5] == -1, rows
+    # 齐声重复/标点变体也算
+    assert fuse._student_greeting("老师好老师好", "zh")
+    assert fuse._student_greeting("老师，好！", "zh")
+    assert not fuse._student_greeting("老师好这道题我会", "zh")
+    print("ok student_greeting")
+
+
+def test_tag_model_fills_rule_abstain():
+    # 规则弃权的变体说法由 bge 多标签分类器补标；低概率不补；
+    # 一段可多标（第 7 列），主标签保持兼容
+    from pipeline import small_models as SM
+    orig = SM.classify_language_multilabel
+    SM.classify_language_multilabel = lambda ctx: [
+        [(9, 0.9), (10, 0.8)], [(7, 0.1)], [(10, 0.4)]]
+    try:
+        segs = [[0, 3, "答对了说得真好"], [3, 6, "把课本翻到第五页"],
+                [6, 9, "嗯这个嘛"]]
+        rows, meta = fuse.tag_rows(segs, [0, 0, 0], lang="zh")
+        assert rows[0][6] == [9, 10], rows
+        assert rows[1][5] == -1 and rows[1][6] == [], rows
+        assert rows[2][5] == -1 and rows[2][6] == [], rows
+    finally:
+        SM.classify_language_multilabel = orig
+    print("ok tag_model_fill")
+
+
 def test_build_acts_coverage():
-    # 构造：教师讲解 0-60s，间隙 60-90s（伏案+练习指令→随堂测试），教师 90-120s
+    # 构造：教师讲解 0-60s，间隙 60-90s（伏案+独立完成练习→自主学习），教师 90-120s
     rows = [
         [0, 30, "同学们好我们今天学习幂函数请大家看黑板", True, -1, 11],
         [30, 60, "那么我们来看这个图象的性质", True, -1, 7],
@@ -95,9 +148,10 @@ def test_build_acts_coverage():
     assert acts[-1][1] == 120.0, acts[-1]
     for i in range(len(acts) - 1):
         assert acts[i][1] == acts[i + 1][0], (i, acts[i], acts[i + 1])
-    # 间隙应判随堂测试(4)
+    # v4: “独立完成练习”是自主学习(2)，不是随堂测试（旧版系统性误判）
     gap = [a for a in acts if a[0] >= 55 and a[0] < 95]
-    assert any(a[2] == 4 for a in gap), acts
+    assert any(a[2] == 2 for a in gap), acts
+    assert not any(a[2] == 4 for a in acts), acts
     print("ok build_acts_coverage", acts)
 
 
@@ -167,11 +221,18 @@ def test_cluster_rescue_split_teacher():
 
 def test_payload_compat():
     p = fuse.build_payload("a.mp4", 100, [], [], "vid", "media/a.mp4",
-                           {"lang": "zh", "agree": 0.8})
+                           {"lang": "zh", "agree": 0.8,
+                            "small_models": {"added": 1},
+                            "tag_model": {"filled": 2},
+                            "small_model_candidates": [{"text": "a"}]})
     for k in ("name", "src", "dur", "rows", "acts", "labels", "notes", "title",
               "online_id", "online_version", "lang", "asr_agree"):
         assert k in p, k
     assert len(p["labels"]) == 14
+    # 小模型/标签统计必须透传进报告 meta（曾被 build_payload 丢弃）
+    assert p["meta"]["small_models"] == {"added": 1}
+    assert p["meta"]["tag_model"] == {"filled": 2}
+    assert p["meta"]["small_model_candidates"] == [{"text": "a"}]
     print("ok payload_compat")
 
 
@@ -182,6 +243,8 @@ if __name__ == "__main__":
     test_tag_question()
     test_en_question_words()
     test_tag_rows_teacher()
+    test_student_greeting()
+    test_tag_model_fills_rule_abstain()
     test_build_acts_coverage()
     test_student_block_stage_share()
     test_en_hyphen_boundary()

@@ -83,5 +83,81 @@ def test_analyze_mock_model():
         assert json.loads((Path(tmp) / 'result.json').read_text())['behavior_events']
 
 
+def test_write_pose_two_tier():
+    # 坐标系：肩 y=30、髋 y=70，scale=40；腕桌面带 y∈(38,70)
+    def make(nose_y, lw_y, rw_y):
+        p = pose()
+        p[0] = [40, nose_y, 0.9]
+        p[9] = [30, lw_y, 0.9]
+        p[10] = [50, rw_y, 0.9]
+        return vision._person_flags(p)[1]
+    assert make(42, 55, 20) == 1   # 明显低头(0.3)+一腕桌面
+    assert make(36, 55, 55) == 1   # 轻微低头(0.15)+双腕桌面
+    assert make(36, 55, 20) == 0   # 轻微低头+一腕：证据不足
+    assert make(28, 55, 55) == 0   # 抬头听讲不算伏案
+
+
+def _person(cx, cy, height=150, standing=0):
+    top = cy - height / 2
+    return {'cx': float(cx), 'cy': float(cy), 'top_y': float(top),
+            'height': float(height), 'standing': standing,
+            'in_zone': top < 320}
+
+
+def test_track_student_to_podium():
+    # 教师在讲台、巡视下台再返回（不误报）；一名学生从座位走到讲台
+    # 停留后回座（应检出）；其余学生静坐。
+    frames = []
+    for t in range(60):
+        persons = [_person(700, 720), _person(850, 760), _person(150, 780)]
+        if t < 18:
+            tcy = 250
+        elif t < 23:
+            tcy = 250 + (t - 17) * 70   # 教师下台巡视（渐进移动，同一轨迹）
+        elif t < 33:
+            tcy = 600
+        elif t < 38:
+            tcy = 600 - (t - 32) * 70   # 教师返回讲台
+        else:
+            tcy = 250
+        persons.append(_person(500, tcy, height=300, standing=1))
+        if t < 10:
+            persons.append(_person(300, 720))
+        elif t < 15:
+            persons.append(_person(300, 720 - (t - 9) * 70, standing=1))
+        elif t < 40:
+            persons.append(_person(300, 300, height=180, standing=1))
+        elif t < 45:
+            persons.append(_person(300, 300 + (t - 39) * 84, standing=1))
+        else:
+            persons.append(_person(300, 720))
+        frames.append(persons)
+    feats, events = vision.track_persons(frames, 1.0, 320, 1000, 60)
+    assert len(events) == 1, events
+    assert 12 <= events[0]['start'] <= 16, events
+    assert 40 <= events[0]['end'] <= 46, events
+    assert feats[10]['podium_student'] == 1, feats[10]   # t=20-22 窗口
+    assert feats[2]['podium_student'] == 0, feats[2]
+    assert sum(f['podium_arrival'] for f in feats) == 1, feats
+    print('ok track_podium', events)
+
+
+def test_track_front_row_standing_no_false_podium():
+    # 前排学生起立回答：top_y 擦进讲台区但中心没明显上移 → 不算上台
+    frames = []
+    for t in range(30):
+        persons = [_person(500, 250, height=300, standing=1)]
+        if 10 <= t < 20:
+            persons.append(_person(300, 460, height=320, standing=1))
+        else:
+            persons.append(_person(300, 480, height=300))
+        frames.append(persons)
+    _feats, events = vision.track_persons(frames, 1.0, 320, 1000, 30)
+    assert events == [], events
+    print('ok track_front_row_no_false')
+
+
 if __name__ == '__main__':
-    test_pose_candidates(); test_intervals(); test_analyze_mock_model(); print('ALL PASS')
+    test_pose_candidates(); test_write_pose_two_tier(); test_intervals(); test_analyze_mock_model()
+    test_track_student_to_podium(); test_track_front_row_standing_no_false_podium()
+    print('ALL PASS')
